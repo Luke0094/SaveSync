@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 # named once is rejected by all three.
 from core.exe_stems import (
     NEVER_A_GAME_STEMS as _NOISE_STEMS,
+    TOOL_RUNTIME_STEMS as _TOOL_RUNTIME_STEMS,
     normalize_stem,
     stem_in,
 )
@@ -112,11 +113,14 @@ def _score_candidate(exe: Path, folder: Path) -> tuple:
     its exe sharing a title); a generic stem ("game.exe", "launcher.exe") is normal for
     games and must not be punished below a random tool, only ranked under a
     matching name; size breaks the remaining ties, since the engine binary
-    dwarfs its helpers.
+    dwarfs its helpers. A runtime a tool put in place of the game's own
+    (MTool_Game.exe) comes first of all: the original beside it no longer
+    starts the game it was changed for, and stays among the alternatives.
     """
     from core.resolvers import fuzzy_score
     from core.save_detector import GENERIC_EXE_STEMS
     stem = exe.stem
+    tool_runtime = stem_in(stem, _TOOL_RUNTIME_STEMS)
     name_match = fuzzy_score(folder.name, stem)
     generic = stem_in(stem, GENERIC_EXE_STEMS)
     try:
@@ -124,8 +128,8 @@ def _score_candidate(exe: Path, folder: Path) -> tuple:
     except OSError:
         size = 0
     # Generic stems rank BELOW a name match but ABOVE unrelated binaries,
-    # which is what the middle term encodes.
-    return (name_match, 1 if generic else 0, size)
+    # which is what the third term encodes.
+    return (1 if tool_runtime else 0, name_match, 1 if generic else 0, size)
 
 
 def _pick(candidates: list, folder: Path) -> Optional[Path]:

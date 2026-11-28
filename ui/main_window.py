@@ -23,7 +23,8 @@ from PySide6.QtWidgets import (
 
 from i18n import t, get_engine
 from ui.styles.theme import palette
-from ui.modal_helpers import information_window_modal, question_window_modal, warning_window_modal
+from ui.modal_helpers import (information_window_modal, question_window_modal,
+                              question_with_checkbox_window_modal, warning_window_modal)
 from ui.overlay import OverlayWidget
 from ui.main_window_cloud import CloudFlowsMixin
 from ui.blur_modal import BlurModalWidget
@@ -778,6 +779,9 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         self._library_page.sync_requested.connect(self._sync_game)
         self._library_page.launch_requested.connect(self._launch_game)
         self._library_page.review_provisional_requested.connect(self._show_provisional_paths_manager)
+        self._library_page.archived_edit_requested.connect(self._edit_archived_game)
+        self._library_page.archived_add_requested.connect(self._add_archived_game)
+        self._library_page.archived_delete_requested.connect(self._delete_archived_game)
 
         # Wire overview page signals
         # Overview's own backup button is the "active game" one (only ever
@@ -5401,6 +5405,26 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         lib.game_added.connect(lambda *_: self._export_config_soon())
         lib.game_removed.connect(lambda *_: self._export_config_soon())
         lib.game_updated.connect(lambda *_: self._export_config_soon())
+        # A game's card beside its saves (core.archive_games) follows what the library says of it - written only
+        # when it changed - so that it is there, and current, whenever the game leaves the library. Every card
+        # is brought up to date once after startup (games added before the cards existed get theirs).
+        lib.game_added.connect(self._store_game_card)
+        lib.game_updated.connect(self._store_game_card)
+        QTimer.singleShot(20000, self._store_all_game_cards)
+
+    def _store_game_card(self, entry) -> None:
+        try:
+            from core.archive_games import store_entry
+            store_entry(entry)
+        except Exception:
+            logger.debug("Game card not stored", exc_info=True)
+
+    def _store_all_game_cards(self) -> None:
+        try:
+            from core.archive_games import store_library
+            store_library()
+        except Exception:
+            logger.warning("Game cards could not be brought up to date", exc_info=True)
 
     def _maybe_run_auto_export_config(self, force: bool = False, look: bool = False, pull_only: bool = False):
         """Keep the configuration on the sync provider in step: look at what is there (core.config_sync.preflight)
@@ -7880,8 +7904,10 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         prior_done: int = 0,
         prior_matched: int = 0,
         prior_completed_ids: list | None = None,
+        approved: bool = False,
     ):
-        """Kick off the opt-in web-search pass over freshly added games.
+        """Kick off the opt-in web-search pass over freshly added games. *approved*: the panel's "Verify manually"
+        (pages behind an anti-bot check through the browser this time).
 
         Opens the detail panel by default (same expectation as before). The
         sidebar bar tracks progress in parallel; the panel only stays hidden
@@ -7901,6 +7927,7 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
             prior_matched=prior_matched,
             prior_total=len(game_ids) + max(0, int(prior_done)),
             prior_completed_ids=prior_completed_ids,
+            approved=approved,
         ):
             self._search_user_minimized = False
             self._search_batch_notice.begin(
@@ -7947,6 +7974,8 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         panel = GameSearchPanel(runner, self)
         panel.dismissed.connect(self._on_batch_search_dismissed)
         panel.minimized.connect(self._on_search_panel_minimized)
+        # ("Verify manually" at the end of a run: those titles again, their walls through the browser)
+        panel.manual_check_requested.connect(lambda ids: self._start_batch_game_search(ids, approved=True))
         self._search_panel = panel
         if show:
             self._search_user_minimized = False
@@ -8239,15 +8268,18 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
             self._remove_shelved_add_entry(dlg)
             return False
 
-    def resurrect_shelved_add_for_entry(self, entry_id: str):
-        """Re-show the shelved edit for *entry_id*, or None if none."""
+    def resurrect_shelved_add_for_entry(self, entry_id: str, archived: bool = False):
+        """Re-show the shelved edit for *entry_id*, or None if none. *archived*: the edit of a not installed
+        game's card (core.archive_games) - kept apart from a library edit of the same id, whose Save goes to the
+        library: one brought back for the other would save to the wrong place."""
         if not entry_id:
             return None
         for entry in list(self._shelved_add_entries):
             d = entry.get("dlg")
             try:
                 ed = getattr(d, "_editing_entry", None)
-                if ed is not None and ed.id == entry_id:
+                if (ed is not None and ed.id == entry_id
+                        and (getattr(d, "_archived", None) is not None) == archived):
                     d.unshelve()
                     return d
             except RuntimeError:
@@ -9775,35 +9807,51 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
             return
         exe_path = entry.exe_path
 
-        # Ask for confirmation before removing
-        reply = question_window_modal(
-            self, t("app.name"),
-            t("library.remove_confirm", name=entry.name),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-        )
+        # Ask for confirmation before removing. A game with backups stays in the archive - the Library's "Not
+        # installed" view - unless the box is ticked: then its backups on this computer go too, and nothing of it
+        # is left to list there (it also keeps an archive from standing beside the same game added again).
+        # Unticked by default: removing from the library never deleted saves, and still does not by itself.
+        from core.backup import get_backup_manager
+        bm = get_backup_manager()
+        archive_folders = bm.archive_folders_for_game(game_id)
+        also_archive = False
+        if archive_folders:
+            count = sum(bm.archive_backup_count(f) for f in archive_folders)
+            reply, also_archive = question_with_checkbox_window_modal(
+                self, t("app.name"),
+                t("library.remove_confirm", name=entry.name),
+                t("library.remove_from_archive_too", count=count),
+                checked=False,
+            )
+        else:
+            reply = question_window_modal(
+                self, t("app.name"),
+                t("library.remove_confirm", name=entry.name),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            )
         if reply != QMessageBox.StandardButton.Yes:
             return
 
+        # The archive first: the removal below keeps the game's card beside whatever backups are left.
+        if also_archive:
+            for folder in archive_folders:
+                bm.delete_archive(folder)
+
         # Remove from library
         get_library().remove_game(game_id)
-        
+
         # Clean up tracking for this exe
         if exe_path:
             self._session_shown_exes.discard(exe_path)
             self._overlay_shown_exes.discard(exe_path)
-        
-        # Clean up icon cache subfolder for this game
-        from core.constants import USER_DATA_DIR
+
+        # Clean up icon cache subfolder for this game - unless the game stays in the archive: its Not installed
+        # card shows the same cover.
         from core.constants import get_install_folder_name
         if entry.name:
-            game_folder = get_install_folder_name(entry.exe_path or "", entry.name, entry.id, entry.computed_folder_name)
-            game_icon_dir = USER_DATA_DIR / "icons" / game_folder
-            if game_icon_dir.exists():
-                try:
-                    import shutil
-                    shutil.rmtree(game_icon_dir)
-                except Exception:
-                    pass
+            if also_archive or not archive_folders:
+                self._delete_game_icon_dir(get_install_folder_name(
+                    entry.exe_path or "", entry.name, entry.id, entry.computed_folder_name))
             self._exit_dialog_shown_exes.discard(exe_path)
             self._pending_unknown.pop(exe_path, None)
             
@@ -9825,6 +9873,124 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         dlg = AddGameDialog(entry=entry, parent=self)
         self._wire_add_game_shelve(dlg)
         dlg.show_and_build()
+
+    def _edit_archived_game(self, game_id: str):
+        """A Not installed card clicked: its card beside its saves opens in Add/Edit (web search included), and
+        Save rewrites that card - the game stays where it is (core.archive_games)."""
+        archived = self._library_page.archived_game(game_id)
+        if archived is None:
+            return
+        if self.resurrect_shelved_add_for_entry(game_id, archived=True) is not None:
+            return
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, lambda a=archived: self._open_archived_card_dialog(a))
+
+    def _open_archived_card_dialog(self, archived):
+        import copy as _copy
+        dlg = AddGameDialog(entry=_copy.deepcopy(archived.entry), parent=self, archived=archived)
+        dlg.archived_saved.connect(lambda _gid: self._library_page.refresh_archived())
+        self._wire_add_game_shelve(dlg)
+        dlg.show_and_build()
+
+    def _add_archived_game(self, game_id: str):
+        """"Add to library" on a Not installed card: the game goes back under its own id - the id its backups are
+        filed under, so they are its backups again at once - with the program this machine ran it from. Launched,
+        it is asked about its saves as any game with saves in the archive is. A program that is not there any
+        more opens the edit panel, to point it at where the game is now."""
+        archived = self._library_page.archived_game(game_id)
+        lib = get_library()
+        if archived is None or lib.get_by_id(game_id) is not None:
+            return
+        from core import archive_games
+        entry = lib.add_game(archive_games.entry_to_restore(archived))
+        if not entry.save_paths:
+            entry = self._link_archive_save_paths(entry)
+        archive_games.store_entry(entry)            # this machine has it again
+        logger.info(f"Not installed game added back to the library: {entry.name}")
+        self._status_bar.showMessage(t("library.archived_added", name=entry.name), 4000)
+        exe = entry.exe_path or ""
+        if not entry.appid and not (exe and Path(exe).exists()):
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0, lambda e=entry: self._open_edit_game_dialog(e))
+
+    @staticmethod
+    def _delete_game_icon_dir(game_folder: str) -> None:
+        from core.constants import USER_DATA_DIR
+        if not game_folder:
+            return
+        game_icon_dir = USER_DATA_DIR / "icons" / game_folder
+        if game_icon_dir.exists():
+            try:
+                import shutil
+                shutil.rmtree(game_icon_dir)
+            except Exception:
+                pass
+
+    def _delete_archived_game(self, game_id: str):
+        """"Delete" on a Not installed card: its backups on this computer, its card and its pictures go, and it
+        is gone from the view. The provider's copies are left alone, as every local delete leaves them."""
+        archived = self._library_page.archived_game(game_id)
+        if archived is None:
+            return
+        from core.backup import get_backup_manager
+        bm = get_backup_manager()
+        name = archived.entry.name
+        reply = question_window_modal(
+            self, t("app.name"),
+            t("library.delete_archived_confirm", name=name, count=bm.archive_backup_count(archived.folder)),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            default_button=QMessageBox.StandardButton.Cancel,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        bm.delete_archive(archived.folder)
+        from core.constants import get_install_folder_name
+        e = archived.entry
+        self._delete_game_icon_dir(get_install_folder_name(e.exe_path or "", e.name, e.id, e.computed_folder_name))
+        self._status_bar.showMessage(t("library.archived_deleted", name=name), 4000)
+        self._library_page.refresh_archived()
+
+    def _link_archive_save_paths(self, entry):
+        """A game put back from the archive with no save paths of its own (its card predates them, or it never
+        had one): the newest backup says where its saves go, and that becomes the game's - linked, nothing
+        restored. The same reading _apply_orphan_backup_to_game(restore=False) makes of an orphan archive: a
+        recorded chain gives the destination on this machine; without one, the place the backup was taken from
+        counts only where it is really there. What cannot be placed keeps its chain for later; the launch then
+        asks about the saves as for any game whose saves are only in the archive."""
+        try:
+            from core.backup import get_backup_manager
+            from core.registry_saves import is_registry_path
+            bm = get_backup_manager()
+            rows = bm.get_backups_for_game(entry.id)
+            if not rows:
+                return entry
+            newest = bm.newest_archive_row(rows) or max(rows, key=lambda b: b.created_dt)
+            from core.zip_guard import save_root_refused
+            _row_is_local = (getattr(newest, "origin", "local") or "local") == "local"
+            paths: list[str] = []
+            for p, chain, dest, from_origin in self._row_destinations(entry, newest):
+                if is_registry_path(p) and not _row_is_local:
+                    continue    # (a registry key a friend's or another PC's backup names is never made the game's own)
+                if from_origin:
+                    dest = p if (is_registry_path(p) or Path(p).exists()) else ""
+                if dest and not is_registry_path(dest) and save_root_refused(dest):
+                    continue    # (not a place saves can go: core.zip_guard.save_root_refused)
+                if not dest:
+                    if chain and not (entry.save_chain or "").strip():
+                        entry.save_chain = chain
+                    continue
+                if dest not in paths:
+                    paths.append(dest)
+                    if chain:
+                        entry.record_path_chain(dest, chain)
+            if paths or (entry.save_chain or "").strip():
+                entry.save_paths = paths
+                entry.save_paths_confirmed = bool(paths)
+                get_library().update_game(entry)
+            logger.info(f"{entry.name!r} back from the archive: {len(paths)} save path(s) linked from its newest backup")
+        except Exception:
+            logger.exception(f"Could not link the archived save paths of {entry.name!r}")
+        return entry
 
     def _sync_game(self, game_id: str):
         entry = get_library().get_by_id(game_id)

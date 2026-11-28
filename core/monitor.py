@@ -29,6 +29,7 @@ except ImportError:
 
 from core.config_manager import get_config
 from core.exe_stems import NEVER_A_GAME_PROCESS_STEMS as _NEVER_A_GAME_PROCESS_STEMS
+from core.exe_stems import expand_stems, stem_in
 from core.library import get_library, GameEntry
 
 logger = logging.getLogger(__name__)
@@ -193,7 +194,8 @@ _MIN_FAMILY_LEN = 5
 # is real for every short brand on the list.
 _SATELLITE_PART = re.compile(
     r"^(?:"
-    r"[0-9]+(?:\.[0-9]+)*"   # 150 / 150.0.4078.99
+    r"v?[0-9]+(?:\.[0-9]+)*"   # 150 / 150.0.4078.99 / v5 (an installer's "<App>_v5.1.7_x64")
+    r"|windows|win64|win32|amd64|arm64"   # the platform an installer names: "<App>-1.18.2-windows-x86-64"
     r"|[0-9a-f]{8,}"         # install GUIDs, hex blobs
     r")$",
     re.IGNORECASE,
@@ -274,6 +276,121 @@ def _stem_ignored(stem: str, *stem_sets) -> bool:
             if len(head) >= _MIN_FAMILY_LEN and _listed(head):
                 return True
     return False
+
+
+# ── Never proposed as a new game ─────────────────────────────────────────────
+#
+# Programs that are never a game, kept from being ANNOUNCED as an unknown one
+# (_is_plausible_game) - each found running long enough to be offered, and
+# answered "don't show again" one by one. Deliberately NOT in _SYSTEM_STEMS:
+# that set also decides whether a LIBRARY game is tracked, and core.watcher
+# reuses it to veto save-path components, where words like "code", "find" or
+# "local" are ordinary folder names. Here a rule can only ever cost an offer.
+
+# Everyday applications, by name (any spelling - see core.exe_stems.stem_in;
+# a satellite of one, "<name>.Client" / "<name>Service", goes with it).
+_NOT_A_GAME_APP_STEMS = expand_stems({
+    # editors and developer tools that run from their own folders
+    "cursor", "windsurf", "antigravity", "antigravity ide", "github desktop",
+    "notepad++", "language server", "language server windows x64", "upx",
+    "chrome native host",
+    # office, media, downloads, utilities
+    "excel", "winword", "powerpnt", "outlook", "onenote",
+    "potplayer", "potplayer64", "potplayer mini", "potplayer mini64", "audacity",
+    "biglybt", "biglybt tor", "localsend", "localsend app",
+    "4k video downloader plus", "youtube downloader", "qtwebengineprocess",
+    "windirstat", "lockhunter", "wise care 365", "uninstalr", "adwcleaner", "dnsjumper",
+    "nearby share", "nearby share launcher", "protonvpn",
+    # launchers' overlays and helpers
+    "gameoverlayui", "gameoverlayui64", "eos bootstrapper", "eos overlay renderer win64 shipping",
+})
+
+# Folders nothing but tools live in (matched on the lowercased path, "/" separators).
+_NOT_A_GAME_DIRS_RE = re.compile(
+    r"/git/(?:usr|mingw64|mingw32|clangarm64|cmd)/"         # Git for Windows' Unix tools: ls, grep, sed, git, curl...
+    r"|/(?:msys64|msys32|msys2|cygwin64|cygwin)/"
+    r"|/node_modules/"
+    r"|/\.[^/]+/extensions/|/resources/app/extensions/"     # an editor's extensions (.vscode, .cursor...) and bundled ones
+    r"|/\.local/bin/"
+    r"|/python[\d.]*/(?:scripts|lib)/|/\.?venv/scripts/"   # pip, pyinstaller and the like
+    r"|/go/bin/|/go/pkg/tool/|/go-build\d*/"               # the Go toolchain, and test binaries it builds in Temp
+    r"|/temp/_mei\d+/"                                      # helpers unpacked by a one-file PyInstaller app
+    r"|/temp/~nsu[^/]*\.tmp/"                               # an NSIS uninstaller's own copy
+    r"|/temp/\{[0-9a-f-]{36}\}/\.(?:cr|be)/"                # the WiX installer engine
+    r"|/programdata/microsoft/windows defender/"
+    r"|/programdata/battle\.net/agent/"
+    r"|/mtool[^/]*/tool/nw\.exe$"                           # MTool's own window (a game's nw.exe stays a game)
+    r"|/program files(?: \(x86\))?/(?:common files/microsoft shared|microsoft office|microsoft visual studio"
+    r"|microsoft vs code|windows kits|nodejs|wsl|intel|asus|adobe|nvidia corporation|eset|proton"
+    r"|google/nearbyshare)/",
+    re.IGNORECASE)
+
+# Words an installer, uninstaller or updater carries in its name, alone or glued to others: "CodeSetup-stable-3.14",
+# "PotPlayerSetup64", "iFlyDownInstall", "BiglyBT_Update_4.1", "inno_updater". A game is never called that - the
+# folder scan already sets these aside (core.exe_stems.INSTALLER_STEMS / UPDATER_STEMS), whole names only.
+_INSTALLER_WORDS = frozenset({
+    "setup", "install", "installer", "uninstall", "uninstaller", "uninst", "update", "updater",
+})
+
+
+def _named_like_installer(stem: str) -> bool:
+    from core.constants import CAMEL_SPLIT_RE
+    spaced = re.sub(CAMEL_SPLIT_RE, " ", stem or "")
+    for tok in re.split(r"[\s._\-]+", spaced):
+        if tok.lower().rstrip("0123456789") in _INSTALLER_WORDS:
+            return True
+    return False
+
+
+def _own_program_dirs() -> tuple:
+    """Where SaveSync's own helper programs live (its bundled Tor, the packer of a source checkout): what it starts
+    itself is never a game the user launched."""
+    import sys as _sys
+    dirs = []
+    if getattr(_sys, "frozen", False):
+        mei = getattr(_sys, "_MEIPASS", "")
+        if mei:
+            dirs.append(mei)
+    else:
+        root = Path(__file__).resolve().parents[1]
+        dirs += [root / "vendor", root / "packaging"]
+    out = []
+    for d in dirs:
+        s = str(d).replace("\\", "/").lower().rstrip("/")
+        if s:
+            out.append(s + "/")
+    return tuple(out)
+
+
+_OWN_PROGRAM_DIRS: Optional[tuple] = None
+
+
+def never_proposed(exe: str) -> bool:
+    """True for a program that is never offered as a new game: an everyday application, a tool in a folder of
+    tools, an installer or updater, or one of SaveSync's own helpers. Never consulted for a game already in the
+    library."""
+    global _OWN_PROGRAM_DIRS
+    if not exe:
+        return False
+    p = Path(exe)
+    if stem_in(p.stem, _NOT_A_GAME_APP_STEMS) or _stem_ignored(p.stem.lower(), _NOT_A_GAME_APP_STEMS):
+        return True
+    if _named_like_installer(p.stem):
+        return True
+    el = str(exe).replace("\\", "/").lower()
+    if _NOT_A_GAME_DIRS_RE.search(el):
+        return True
+    if _OWN_PROGRAM_DIRS is None:
+        _OWN_PROGRAM_DIRS = _own_program_dirs()
+    return any(el.startswith(d) for d in _OWN_PROGRAM_DIRS)
+
+
+def never_announced(exe: str) -> bool:
+    """A program the monitor would not announce today: a name it ignores outright, or never_proposed. What the unknown-
+    game queue drops from detections recorded before a rule covered them (ui.unknown_history.pending_entries)."""
+    if not exe:
+        return False
+    return _stem_ignored(_stem(Path(exe).name), _SYSTEM_STEMS) or never_proposed(exe)
 
 
 def _get_launcher_appid(pid: int) -> Optional[str]:
@@ -785,6 +902,9 @@ class ProcessMonitor(QObject):
                     "/snap/snapd",
                 )
             if any(el.startswith(d) for d in ProcessMonitor._CACHED_SYSTEM_DIRS):
+                return False
+            # An everyday application, a tool, an installer, SaveSync's own helper (see never_proposed).
+            if never_proposed(str(p)):
                 return False
 
             # If it's not in system directories and has reasonable size, it's plausible

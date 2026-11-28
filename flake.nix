@@ -86,7 +86,7 @@
 
         savesyncPkg = pkgs.python312Packages.buildPythonApplication {
           pname = "savesync";
-          version = "1.5.3";
+          version = "1.6.0";
           format = "other";
 
           # `./.` on its own drags offline_deps/, dist/ and build/ — about

@@ -789,6 +789,15 @@ QPushButton#row_play_btn:pressed {
     border-radius: 3px;
 }
 
+/* The same chip beside the name in a list row, a step larger like the row's name. */
+#game_row_version {
+    color: #9a9aaa;
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(255, 255, 255, 0.08);
+    border-radius: 3px;
+}
+
 /* The pages the info box turns through while the pointer is on a card's picture. */
 #game_card_details {
     color: #b4b4c2;

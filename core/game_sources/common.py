@@ -123,11 +123,13 @@ def _normalize_numerals(text: str) -> str:
         lambda m: _ROMAN_TO_ARABIC.get(m.group(0).lower(), m.group(0)), text)
 
 # Matches version/build strings where the number is NOT a sequel identifier.
-# e.g. "v1.0.1", "ver2", "version 3.0.1", "b12", "build 15" — the digits
-# inside are version/build numbers and must NOT be treated as mandatory
-# sequel numbers.
+# e.g. "v1.0.1", "ver2", "version 3.0.1", "b12", "build 15", "r12", "release 3"
+# — the digits inside are version/build numbers and must NOT be treated as
+# mandatory sequel numbers. (A bare "r" before a lone 15/18 is the age rating
+# "R18", not a release: see constants.VERSION_HEAD.)
 _VER_NUM_RE = re.compile(
-    r'\b(?:v(?:er(?:sion)?)?|b(?:uild)?)\s*(?P<num>\d+(?:[._]\d+)*)',
+    r'\b(?:(?:v(?:er(?:sion)?)?|b(?:uild)?|rel(?:ease)?)\s*|r\s*(?!1[58](?![._]?\d)))'
+    r'(?P<num>\d+(?:[._]\d+)*(?:[a-z](?:[._]\d+)+)?)',
     re.IGNORECASE,
 )
 
@@ -736,6 +738,10 @@ _FORUM_GATED_RE = re.compile(
     re.IGNORECASE,
 )
 
+# The labels a thread header names its developer with, in the order they are trusted.
+_FORUM_DEV_KEYS = ('developer/publisher', 'developer', 'developers', 'dev', 'artist', 'author',
+                   'circle', 'publisher', 'publishers')
+
 # Explicit date shapes seen in thread headers: 2025-10-30 / 30.10.2025 /
 # "30 Oct 2025" / "Oct 30, 2025" / bare year.
 _FORUM_DATE_RE = re.compile(
@@ -801,7 +807,7 @@ _THREAD_LABEL_SPAN_RE = re.compile(
 _THREAD_TAG_TAIL_RE = re.compile(r'\s*\[[^\[\]]{1,60}\]\s*$')
 _THREAD_TAG_HEAD_RE = re.compile(r'^\s*\[[^\[\]]{1,60}\]\s*')
 _THREAD_PAREN_VERSION_RE = re.compile(
-    r'\s*\((?:v|ver\.?|version\s*)?\d[\w.\-]*\)\s*$', re.IGNORECASE)
+    r'\s*\((?:v|ver\.?|version\s*|rel\.?|release\s*|r(?!1[58]\)))?\d[\w.\-]*\)\s*$', re.IGNORECASE)
 
 
 def strip_thread_tags(text: str) -> str:
@@ -858,7 +864,9 @@ def _parse_forum_description(text: str) -> dict:
     # pollute neither the overview nor any field value.
     # Runs of spaces collapse; LINE ENDS stay (a page that kept them lets a
     # one-line value end where its line does — see the language field below).
-    text = _FORUM_GATED_RE.sub(' ', text.replace('\r', '\n'))
+    # (a placeholder ends the line it is on: what followed it - the gated link's caption - is no part of the value
+    # before it)
+    text = _FORUM_GATED_RE.sub('\n', text.replace('\r', '\n'))
     text = re.sub(r'[^\S\n]+', ' ', text)
     text = re.sub(r' ?\n[ \n]*', '\n', text).strip()
     labels = list(_FORUM_LABEL_RE.finditer(text))
@@ -884,12 +892,16 @@ def _parse_forum_description(text: str) -> dict:
         # that runs until the next field, not a later duplicate.
         if key not in seg:
             raw = text[start:end]
-            if key in ('language', 'languages'):
+            if key in ('language', 'languages') or key in _FORUM_DEV_KEYS:
                 # One line and no more. Whatever label follows ("Store:", or
                 # any other) is not a language, and the lines are the only
                 # boundary that needs no list of labels. A value that starts
                 # on the next line ("Language:" then a break) is that line.
-                raw = next((ln for ln in raw.split('\n') if ln.strip()), '')
+                # The developer too: its name is the line; what a forum puts
+                # after it for a signed-out visitor - "Log in or register to
+                # see links", then the link captions - is not (the gated
+                # placeholder is a line end: see _FORUM_GATED_RE above).
+                raw = next((ln for ln in raw.split('\n') if ln.strip(' -–—|·,;')), '')
             seg[key] = ' '.join(raw.split()).strip('.,;·|-–— ')
 
     has_struct = any(k in seg for k in _FORUM_STRUCT_KEYS)
@@ -912,10 +924,7 @@ def _parse_forum_description(text: str) -> dict:
             return {}
 
     out: dict = {'overview': overview}
-    dev = next((seg[k] for k in ('developer/publisher', 'developer',
-                                 'developers', 'dev', 'artist', 'author',
-                                 'circle', 'publisher', 'publishers')
-                if seg.get(k)), None)
+    dev = next((seg[k] for k in _FORUM_DEV_KEYS if seg.get(k)), None)
     if dev:
         # Thread headers routinely append the developer's link labels to the
         # name ("PixelForge Patreon - Discord - Itch.io") — cut at the first

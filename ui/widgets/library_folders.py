@@ -24,6 +24,10 @@ from ui.styles.theme import palette, ThemedMixin
 from ui.widgets.library_drag import _active_drag, DragProxy
 from ui.widgets.search_inputs import GhostClearableLineEdit, _SuggestPopup
 
+# The sidebar row of the games whose saves are archived but that are not in the library (core.archive_games):
+# a view, not a folder - nothing is filed into it, moved into it or made under it.
+NOT_INSTALLED = "__not_installed__"
+
 logger = logging.getLogger(__name__)
 
 FOLDER_COLOR_KEYS = [
@@ -554,9 +558,11 @@ class FolderRow(QFrame, ThemedMixin):
     clicked = Signal(str)        # folder_path
     add_sub = Signal(str)        # parent folder_path
 
-    def __init__(self, path: str, name: str, color_key: str, depth: int, parent=None):
+    def __init__(self, path: str, name: str, color_key: str, depth: int, parent=None,
+                 icon: str = "📁"):
         super().__init__(parent)
         self._path = path
+        self._icon = icon
         self._name = name
         self._color_key = color_key
         self._depth = depth
@@ -576,7 +582,7 @@ class FolderRow(QFrame, ThemedMixin):
         layout.setSpacing(5)
 
         # Folder icon with color
-        icon_lbl = QLabel("📁")
+        icon_lbl = QLabel(self._icon)
         icon_lbl.setFixedWidth(scaled(18, self))
         icon_lbl.setObjectName("folder_row_icon")
         layout.addWidget(icon_lbl)
@@ -610,7 +616,7 @@ class FolderRow(QFrame, ThemedMixin):
         self._apply_style()
 
     def enterEvent(self, event):
-        self._add_btn.setVisible(True)
+        self._add_btn.setVisible(self._path != NOT_INSTALLED)    # (a view: nothing is made under it)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
@@ -651,7 +657,7 @@ class FolderRow(QFrame, ThemedMixin):
             tree.clear_drag_hover()
 
     def mouseMoveEvent(self, event):
-        if self._path == "__all__":
+        if self._path in ("__all__", NOT_INSTALLED):
             return
         if not (event.buttons() & Qt.MouseButton.LeftButton) or not getattr(self, '_drag_start', None):
             return
@@ -729,7 +735,7 @@ class FolderRow(QFrame, ThemedMixin):
                 target_path = widget_under._path
                 break
             widget_under = widget_under.parentWidget()
-        if not target_path or target_path == src_path:
+        if not target_path or target_path in (src_path, NOT_INSTALLED):
             return
         # Don't allow moving into own subtree
         if target_path.startswith(src_path + "/"):
@@ -1145,6 +1151,15 @@ class FolderTree(QFrame, ThemedMixin):
         self._layout.addWidget(all_row)
         self._rows.append(all_row)
 
+        # "Not installed": the games whose saves are archived but that are not in the library - they are
+        # shown here only, never counted with the library's own (see LibraryPage).
+        ni_row = FolderRow(NOT_INSTALLED, t("library.not_installed"), "text_muted", 0, icon="📦")
+        ni_row.setToolTip(t("library.not_installed_tooltip"))
+        ni_row.clicked.connect(self._on_row_clicked)
+        ni_row.set_selected(self._selected_path == NOT_INSTALLED)
+        self._layout.addWidget(ni_row)
+        self._rows.append(ni_row)
+
         # Build from config
         folders = get_config().get("library_folders", [])
         _ensure_children_field(folders)
@@ -1223,7 +1238,7 @@ class FolderTree(QFrame, ThemedMixin):
             row_rect = row.rect()
             hit = (row_global.x() <= global_pos.x() <= row_global.x() + row_rect.width()
                    and row_global.y() <= global_pos.y() <= row_global.y() + row_rect.height())
-            row.set_drag_hover(hit)
+            row.set_drag_hover(hit and row._path != NOT_INSTALLED)     # (not a place to drop into)
 
     def clear_drag_hover(self):
         """Remove all drag hover highlights."""
@@ -1422,6 +1437,8 @@ class FolderTree(QFrame, ThemedMixin):
         # Find which row was right-clicked
         for row in self._rows:
             if row.geometry().contains(event.pos()):
+                if row._path == NOT_INSTALLED:
+                    return                  # a view: nothing to rename, colour or delete
                 if row._path == "__all__":
                     # All-games row: just the root "new folder" shortcut
                     menu = QMenu(self)

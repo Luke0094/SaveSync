@@ -2327,7 +2327,8 @@ class SettingsPage(PageScrollMixin, QWidget):
         config.set("p2p_proxy_local_dns",    self._p2p_proxy_dns_cb.isChecked())
         from core.p2p import proxy as _px
         _user, _pw = self._p2p_proxy_user_edit.text().strip(), self._p2p_proxy_pw_edit.text()
-        if not _px.save_credentials(_user, _pw) and (_user or _pw):
+        if not _px.save_credentials(_user, _pw, host=self._p2p_proxy_host_edit.text().strip(),
+                                    port=self._p2p_proxy_port_spin.value()) and (_user or _pw):
             warning_window_modal(self, t("settings.p2p_proxy"), t("settings.p2p_proxy_login_not_saved"))
         config.set("p2p_friends_online",     self._p2p_friends_online_cb.isChecked())
         config.set("p2p_friends_media",      self._p2p_media_cb.isChecked())

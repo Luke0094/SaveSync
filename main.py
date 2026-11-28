@@ -14,8 +14,17 @@ else:
     except ImportError:
         fcntl = None
 
-# Same mutex name used by runtime_splash_hook.py
-_MUTEX_NAME = "Global\\SaveSyncSingleInstance"
+import instance_handoff     # (standard library only: the instance names, and a launch that finds SaveSync running)
+
+
+def _single_instance_mutex_name() -> str:
+    """The single-instance mutex: in this session's own namespace and per user. In "Global\\" with one fixed name, any
+    other account on the PC could create it first, and SaveSync would then refuse to start, "already running".
+    Must stay in sync with runtime_splash_hook.py."""
+    return instance_handoff.mutex_name()
+
+
+_MUTEX_NAME = _single_instance_mutex_name()
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent))
@@ -120,11 +129,23 @@ def _acquire_lock() -> bool:
 
     if sys.platform == "win32":
         _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        _kernel32.CreateMutexW.restype = ctypes.c_void_p
+        _kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+        _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         handle = _kernel32.CreateMutexW(None, True, _MUTEX_NAME)
         last_err = ctypes.get_last_error()
         if last_err == 183:  # ERROR_ALREADY_EXISTS
+            # A newer version takes over from the copy running when the user agrees (instance_handoff); the handle is
+            # the running copy's mutex, owned once that copy has ended.
+            if handle and instance_handoff.take_over(lambda s: instance_handoff.wait_mutex(handle, s)):
+                _lock_handle = handle
+                return True
             if handle:
                 _kernel32.CloseHandle(handle)
+            return False
+        if not instance_handoff.clear_legacy():     # (a 1.5.3 or earlier, other lock names, that the user keeps)
+            _kernel32.ReleaseMutex(handle)
+            _kernel32.CloseHandle(handle)
             return False
         _lock_handle = handle
         return True
@@ -134,9 +155,17 @@ def _acquire_lock() -> bool:
     # in one shell and not in another, an AppImage with its own HOME, a sandbox) did not see each other: two instances.
     lock_path = Path(_unix_lock_path())
     try:
-        _lock_handle = open(lock_path, "a+")
+        _lock_handle = _open_own_lock_file(str(lock_path))
         if fcntl is not None:
-            fcntl.flock(_lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(_lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                # A newer version takes over from the copy running when the user agrees (instance_handoff).
+                held = _lock_handle
+                if not instance_handoff.take_over(lambda s: instance_handoff.wait_flock(held, s)):
+                    raise
+            if not instance_handoff.clear_legacy():
+                raise OSError("an older SaveSync is running and stays")
         _lock_handle.seek(0)
         _lock_handle.truncate()
         _lock_handle.write(str(os.getpid()))
@@ -178,6 +207,7 @@ def _release_lock():
 
     if not _lock_handle:
         return
+    instance_handoff.remove_version_file()
 
     if sys.platform == "win32":
         # Release Named Mutex (whether from runtime hook or local fallback)
@@ -209,12 +239,23 @@ def _release_lock():
 
 
 def _unix_lock_path() -> str:
-    """The Unix single-instance lock file: per user, in the temp directory (as the show socket is). Must stay in sync with the copy in
-    runtime_splash_hook.py."""
-    import re
-    import tempfile
-    user = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
-    return os.path.join(tempfile.gettempdir(), "SaveSyncLock-" + re.sub(r"\W+", "_", user))
+    """The Unix single-instance lock file: per user, in the user's own runtime directory (XDG_RUNTIME_DIR, private to
+    them) when there is one, else the temp directory. Must stay in sync with the copy in runtime_splash_hook.py."""
+    return instance_handoff.unix_lock_path()
+
+
+def _open_own_lock_file(path: str):
+    """Open the lock file for writing - never through a symbolic link (one planted in a shared temp directory would
+    have had another user's file truncated) and only when it is this user's own. Raises OSError otherwise.
+    Must stay in sync with the copy in runtime_splash_hook.py."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if hasattr(os, "getuid") and os.fstat(fd).st_uid != os.getuid():
+            raise OSError(f"{path} belongs to another user")
+        return os.fdopen(fd, "r+")
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def _instance_show_name() -> str:
@@ -222,9 +263,7 @@ def _instance_show_name() -> str:
     running instance. Per-user, so two Windows sessions never collide.
     Must stay in sync with the copy in runtime_splash_hook.py (frozen
     second instances ping from there, before any project import exists)."""
-    import re
-    user = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
-    return "SaveSyncShow-" + re.sub(r"\W+", "_", user)
+    return instance_handoff.show_name()
 
 
 def _ping_running_instance() -> bool:
@@ -246,11 +285,14 @@ def _ping_running_instance() -> bool:
             ERROR_PIPE_BUSY = 231
             INVALID = ctypes.c_void_p(-1).value
             path = "\\\\.\\pipe\\" + name
-            handle = k32.CreateFileW(path, GENERIC_WRITE, 0, None, OPEN_EXISTING, 0, None)
+            # Identification only: whoever serves the pipe may learn who connected, never act as them (without
+            # SECURITY_SQOS_PRESENT a pipe created first by another program could impersonate this user).
+            SQOS_IDENTIFICATION = 0x00100000 | 0x00010000
+            handle = k32.CreateFileW(path, GENERIC_WRITE, 0, None, OPEN_EXISTING, SQOS_IDENTIFICATION, None)
             if handle in (None, INVALID) and ctypes.get_last_error() == ERROR_PIPE_BUSY:
                 # All pipe instances momentarily taken — wait briefly, retry once
                 k32.WaitNamedPipeW(path, 1000)
-                handle = k32.CreateFileW(path, GENERIC_WRITE, 0, None, OPEN_EXISTING, 0, None)
+                handle = k32.CreateFileW(path, GENERIC_WRITE, 0, None, OPEN_EXISTING, SQOS_IDENTIFICATION, None)
             if handle in (None, INVALID):
                 return False
             k32.CloseHandle(handle)
@@ -273,8 +315,10 @@ def _ping_running_instance() -> bool:
 # QLocalSocket protocol needs an exchange the ctypes ping never performs), so
 # the listener is a plain Win32 named pipe served from a thread. The ping
 # above connects, we get the connection, the callback brings the window up.
-def _start_show_pipe(callback) -> None:
-    """Serve ``\\\\.\\pipe\\<show-name>`` on a daemon thread (Windows only)."""
+def _start_show_pipe(callback, on_quit=None) -> None:
+    """Serve ``\\\\.\\pipe\\<show-name>`` on a daemon thread (Windows only). A client that writes nothing is the
+    "come to the front" ping (*callback*); one that writes a line is answered (instance_handoff.answer) - "quit", from a
+    newer version the user is starting in this one's place, calls *on_quit*."""
     import threading
     import time
 
@@ -299,10 +343,13 @@ def _start_show_pipe(callback) -> None:
     def _serve():
         while True:
             try:
+                # FIRST_PIPE_INSTANCE: never an extra instance of a pipe some other program created under this name;
+                # REJECT_REMOTE_CLIENTS: only this computer can knock.
+                # (buffers of their own: a one-line request or answer never waits for the other end to read it)
                 handle = k32.CreateNamedPipeW(
-                    path, PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                    1, 0, 0, NMPWAIT_USE_DEFAULT_WAIT, None)
+                    path, PIPE_ACCESS_DUPLEX | 0x00080000,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | 0x00000008,
+                    1, 4096, 4096, NMPWAIT_USE_DEFAULT_WAIT, None)
             except Exception:
                 time.sleep(0.5)
                 continue
@@ -314,12 +361,81 @@ def _start_show_pipe(callback) -> None:
                 if not ok and ctypes.get_last_error() == ERROR_PIPE_CONNECTED:
                     ok = True   # client connected between Create and Connect
                 if ok:
-                    callback()
+                    action = instance_handoff.serve_pipe_client(handle, APP_VERSION)
+                    if action == "show":
+                        callback()
+                    elif action == "quit" and on_quit is not None:
+                        on_quit()
+            except Exception:
+                logging.debug("Show pipe client failed", exc_info=True)
             finally:
                 k32.CloseHandle(handle)
 
     t = threading.Thread(target=_serve, name="show-pipe", daemon=True)
     t.start()
+
+
+def _start_show_socket(on_show, on_quit):
+    """Serve the show socket with a QLocalServer (Linux/macOS) - the counterpart of _start_show_pipe, on the GUI
+    thread. A client that writes nothing is the "come to the front" ping (*on_show*); a line is a request
+    (instance_handoff.answer), "quit" calling *on_quit*. The server is returned: the caller keeps it alive."""
+    import tempfile
+    from PySide6.QtCore import QTimer
+    from PySide6.QtNetwork import QLocalServer, QLocalSocket
+    # The client connects to tempfile.gettempdir()/name: QLocalServer's own temp path is not always that directory.
+    show_path = os.path.join(tempfile.gettempdir(), _instance_show_name())
+    QLocalServer.removeServer(show_path)
+    server = QLocalServer()
+
+    def serve(conn):
+        state = {"buf": b"", "done": False}
+
+        def finish(action):
+            if state["done"]:
+                return
+            state["done"] = True
+            if action == "show":
+                on_show()
+            elif action == "quit":
+                on_quit()
+            conn.disconnectFromServer()        # (an answer written first goes out before the close)
+            conn.deleteLater()
+
+        def on_ready():
+            if state["done"]:
+                return
+            state["buf"] += bytes(conn.readAll())
+            if b"\n" in state["buf"] or len(state["buf"]) > 256:
+                reply, action = instance_handoff.answer(state["buf"], APP_VERSION)
+                if reply:
+                    conn.write(reply)
+                    conn.flush()
+                finish(action)
+
+        def on_gone():
+            on_ready()                         # (a request that arrived with the close still counts)
+            finish("show")
+
+        conn.readyRead.connect(on_ready)
+        conn.disconnected.connect(on_gone)
+        QTimer.singleShot(1000, lambda: finish("show"))
+        if conn.bytesAvailable():
+            on_ready()
+        elif conn.state() != QLocalSocket.LocalSocketState.ConnectedState:
+            finish("show")
+
+    def on_new():
+        while server.hasPendingConnections():
+            conn = server.nextPendingConnection()
+            if conn is not None:
+                serve(conn)
+
+    server.newConnection.connect(on_new)
+    # Only this user can knock: a "quit" from anyone else must not reach it.
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    if not server.listen(show_path):
+        logging.warning(f"Second-instance listener unavailable: {server.errorString()}")
+    return server
 
 
 def _already_running_message() -> str:
@@ -711,6 +827,10 @@ def main():
     # "already running".
     sys._savesync_instance_checked = True
 
+    # Which version holds the lock, for the frozen builds' Tcl check (same version: "already running" there, before
+    # Python; another one is left to instance_handoff). Removed in _release_lock.
+    instance_handoff.write_version_file(APP_VERSION)
+
     # The lock is ours, so no other copy is using an unpack folder an earlier run left behind
     # (a crash, a kill) in SaveSync's own runtime folder; and what this run unpacked is noted,
     # to be looked at again now and then (a cleaner can sweep files out from under it).
@@ -728,12 +848,25 @@ def main():
     # The callback resolves `window` lazily: the pipe may receive a ping
     # before MainWindow exists, so the raise happens on the first call that
     # follows window creation.
+    _window_ref = {}
+    _quit_pending = []
+
+    def _quit_for_newer():
+        """A newer version the user is starting asked this one to quit (instance_handoff): the tray's Quit. Asked
+        before the window exists, it quits as soon as it does."""
+        w = _window_ref.get("w")
+        if w is None:
+            _quit_pending.append(True)
+            return
+        logging.info("A newer SaveSync is starting in this one's place - quitting.")
+        w._quit_app()
+
     if sys.platform == "win32":
         from PySide6.QtCore import QObject, Signal
-        _window_ref = {}
 
         class _ShowSignal(QObject):
             requested = Signal()
+            quit_requested = Signal()
 
         _show_signal = _ShowSignal()
 
@@ -749,7 +882,8 @@ def main():
         # thread's event loop (receiver lives there), so Qt widget calls
         # always happen on the GUI thread.
         _show_signal.requested.connect(_raise_window)
-        _start_show_pipe(_show_signal.requested.emit)
+        _show_signal.quit_requested.connect(_quit_for_newer)
+        _start_show_pipe(_show_signal.requested.emit, _show_signal.quit_requested.emit)
         _window_ref["w"] = None  # filled in below once MainWindow is created
     else:
         # QLocalServer serves AF_UNIX sockets on Linux/macOS; the plain
@@ -759,11 +893,6 @@ def main():
         # tempfile.gettempdir()/name, so the server must listen on that same
         # absolute path: QLocalServer's own temp path would not always be
         # the same directory tempfile picks.
-        import tempfile
-        from PySide6.QtNetwork import QLocalServer
-        _window_ref = {}
-        _show_name = os.path.join(tempfile.gettempdir(), _instance_show_name())
-
         def _on_second_instance():
             w = _window_ref.get("w")
             if w is not None:
@@ -772,22 +901,7 @@ def main():
                 except Exception:
                     pass
 
-        QLocalServer.removeServer(_show_name)
-        _show_server = QLocalServer()
-
-        def _on_qt_second_instance():
-            while _show_server.hasPendingConnections():
-                conn = _show_server.nextPendingConnection()
-                if conn is not None:
-                    conn.close()
-                    conn.deleteLater()
-            _on_second_instance()
-
-        _show_server.newConnection.connect(_on_qt_second_instance)
-        if not _show_server.listen(_show_name):
-            logging.warning(
-                f"Second-instance listener unavailable: {_show_server.errorString()}"
-            )
+        _show_server = _start_show_socket(_on_second_instance, _quit_for_newer)   # (kept: the server lives with it)
 
     # Phase 1: filesystem-only startup (native splash already visible)
     from core.startup import ensure_data_directory, validate_directories, cleanup_temp_files, check_dependencies
@@ -997,8 +1111,18 @@ def main():
         from PySide6.QtGui import QDesktopServices
         QDesktopServices.setUrlHandler("savesync", window, "handleSavesyncUrl")
 
+        # A search that meets an anti-bot wall may offer to pass it in the browser (core.browser_check).
+        try:
+            from ui.browser_check_prompt import install as _install_browser_check
+            _install_browser_check()
+        except Exception:
+            logging.debug("Anti-bot check prompt not installed", exc_info=True)
+
         # Hand the created window to the early second-launch listener.
         _window_ref["w"] = window
+        if _quit_pending:
+            from PySide6.QtCore import QTimer as _QTimer
+            _QTimer.singleShot(0, _quit_for_newer)
 
         # From here on a frozen window leaves its cause in the log.
         from core.stall_watchdog import start_stall_watchdog

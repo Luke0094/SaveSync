@@ -25,61 +25,27 @@ from ui.modal_helpers import information_window_modal
 logger = logging.getLogger(__name__)
 
 
-def _folder_size(path_str: str, exclude_subdirs: Optional[set] = None) -> tuple[int, int]:
-    """Return (total_bytes, file_count) for a directory.
-
-    Files under any path in *exclude_subdirs* are skipped so that when a
-    parent path (e.g. ``game/``) and a child path (e.g. ``game/saves/``) are
-    both tracked, the parent's size does not double-count the child's files.
-    """
-    try:
-        p = Path(path_str)
-        if not p.is_dir():
-            return (0, 0)
-        total, count = 0, 0
-        excl_resolved: list[Path] = []
-        if exclude_subdirs:
-            for ep in exclude_subdirs:
-                try:
-                    excl_resolved.append(Path(ep).resolve())
-                except Exception:
-                    pass
-        for f in p.rglob("*"):
-            if f.is_file():
-                if excl_resolved:
-                    skip = False
-                    try:
-                        f_res = f.resolve()
-                        for excl in excl_resolved:
-                            try:
-                                f_res.relative_to(excl)
-                                skip = True
-                                break
-                            except ValueError:
-                                pass
-                    except Exception:
-                        pass
-                    if skip:
-                        continue
-                try:
-                    total += f.stat().st_size
-                    count += 1
-                except OSError:
-                    pass
-        return (total, count)
-    except Exception:
-        return (0, 0)
-
-
-def _fmt_size_and_count(path_str: str, exclude_subdirs: Optional[set] = None) -> str:
-    """Format size and count, optionally excluding sub-paths already tracked.
+def _fmt_size_and_count(path_str: str, exclude_subdirs: Optional[set] = None, game_id: str = "",
+                        excluded_files=None) -> str:
+    """Size and count of what a backup of the folder would hold - core.backup.save_folder_totals: no
+    engine data (Ren'Py's own ``sync`` mirror), asset folder or unticked file (*excluded_files*, and
+    the game's recorded ones), and nothing under *exclude_subdirs*, the child paths tracked on rows
+    of their own (a parent ``game/`` and a child ``game/saves/`` do not count the same files twice).
 
     Callers should run this in a background thread for large directories.
     """
     from core.registry_saves import is_registry_path, registry_value_count
     if is_registry_path(path_str):
         return f"({registry_value_count(path_str)} {t('file_list.registry_values')})"
-    s, c = _folder_size(path_str, exclude_subdirs)
+    p = Path(path_str)
+    if not (p.is_dir() or p.is_file()):
+        return f"({t('common.empty')})"
+    try:
+        from core.backup import save_folder_totals
+        c, s, _cut = save_folder_totals(path_str, game_id=game_id, excluded=excluded_files,
+                                        skip_under=exclude_subdirs or ())
+    except Exception:
+        c, s = 0, 0
     if c == 0:
         return f"({t('common.empty')})"
     file_word = t('file_list.files') if c != 1 else t('file_list.file')
@@ -117,13 +83,20 @@ class PathRow(QFrame):
         self._refresh_size()
 
     def _refresh_size(self):
-        """Recompute size label in background thread."""
+        """Recompute size label in background thread - again on every tick or untick in the file list."""
         _path = self._path
         _excl = set(self._excluded_subdirs)
+        _game_id = self._game_id
+        _unticked = set()
+        if self.file_list is not None:
+            try:
+                _unticked = self.file_list.get_excluded_files()
+            except RuntimeError:
+                pass
         info_lbl = self._info_lbl
 
         def _compute():
-            text = _fmt_size_and_count(_path, _excl if _excl else None)
+            text = _fmt_size_and_count(_path, _excl if _excl else None, _game_id, _unticked)
             try:
                 from PySide6.QtCore import QMetaObject, Qt as QtConst, Q_ARG
                 QMetaObject.invokeMethod(
@@ -172,8 +145,11 @@ class PathRow(QFrame):
                 # alone — confirmed against a real nested-release install
                 # where the stored label was just the inner folder's bare
                 # name, with the actual version one folder further up.
+                # (a version typed by hand in Add/Edit for that exe comes first, as on the card)
+                from core.library import manual_version
                 from core.save_detector import find_version_near
-                return find_version_near(exe_path) or label
+                return (manual_version(getattr(entry, "version_overrides", None), exe_path)
+                        or find_version_near(exe_path) or label)
             except (OSError, ValueError):
                 continue
         return ""
@@ -276,6 +252,10 @@ class PathRow(QFrame):
             except Exception:
                 pass
         outer.addWidget(self.file_list)
+        # (a file ticked or unticked changes what the backup holds: the size and count beside the path follow)
+        self.file_list.selection_changed.connect(self._refresh_size)
+        if self.file_list.get_excluded_files():
+            self._refresh_size()
         # The path's own tick governs its files — see
         # FileListWidget.set_selectable for why they follow rather than stay
         # independently editable.
@@ -296,6 +276,7 @@ class PathRow(QFrame):
                 self.file_list.refresh_from_store()
             except RuntimeError:
                 pass
+        self._refresh_size()
 
     def is_checked(self) -> bool:
         """Return whether this path is checked."""

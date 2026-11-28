@@ -157,10 +157,8 @@ class OneDriveProvider(SyncProvider):
                         logger.warning(f"MSAL cache path outside user directory, skipping: {cache_dir}")
                         return
                     os.makedirs(cache_dir, exist_ok=True)
-                    fd = os.open(preauth_cache_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    with os.fdopen(fd, "w") as _f:
-                        _f.write(cache.serialize())
-                    _restrict_file_acl(preauth_cache_path)
+                    from sync.base import write_secret_text     # (kept encrypted, like the credential store)
+                    write_secret_text(preauth_cache_path, cache.serialize())
                 except Exception as e:
                     logger.warning(f"Failed to save MSAL token cache: {e}")
 
@@ -227,8 +225,11 @@ class OneDriveProvider(SyncProvider):
         )
         cache = msal.SerializableTokenCache()
         if os.path.exists(token_cache_path):
-            with open(token_cache_path) as _f:
-                cache.deserialize(_f.read())
+            try:
+                from sync.base import read_secret_text   # (encrypted; an older plain one is encrypted in place)
+                cache.deserialize(read_secret_text(token_cache_path))
+            except Exception as e:
+                logger.warning(f"MSAL token cache unreadable - sign in again: {e}")
         app      = msal.PublicClientApplication(client_id, authority=authority, token_cache=cache)
         accounts = app.get_accounts()
         result   = None
@@ -267,8 +268,11 @@ class OneDriveProvider(SyncProvider):
         )
         cache = msal.SerializableTokenCache()
         if os.path.exists(token_cache_path):
-            with open(token_cache_path) as _f:
-                cache.deserialize(_f.read())
+            try:
+                from sync.base import read_secret_text   # (encrypted; an older plain one is encrypted in place)
+                cache.deserialize(read_secret_text(token_cache_path))
+            except Exception as e:
+                logger.warning(f"MSAL token cache unreadable - sign in again: {e}")
 
         app = msal.PublicClientApplication(client_id, authority=authority, token_cache=cache)
 
@@ -400,13 +404,8 @@ class OneDriveProvider(SyncProvider):
                                         cache_dir = os.path.dirname(
                                             os.path.abspath(self._msal_cache_path))
                                         os.makedirs(cache_dir, exist_ok=True)
-                                        fd = os.open(
-                                            self._msal_cache_path,
-                                            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                                            0o600)
-                                        with os.fdopen(fd, "w") as _f:
-                                            _f.write(self._msal_cache.serialize())
-                                        _restrict_file_acl(self._msal_cache_path)
+                                        from sync.base import write_secret_text
+                                        write_secret_text(self._msal_cache_path, self._msal_cache.serialize())
                                     except Exception as e:
                                         logger.warning(
                                             f"Failed to save refreshed MSAL cache: {e}")

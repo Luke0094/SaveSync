@@ -101,8 +101,132 @@ def _is_cert_verify_error(exc: Exception) -> bool:
     return isinstance(reason, ssl.SSLCertVerificationError)
 
 
+# The most a page, an API answer or a picture may be. The addresses come off search results and scraped pages, and a
+# body read whole with no limit is a memory exhaustion one link away. Pictures have their own, lower cap (fetch_image).
+MAX_RESPONSE_BYTES = 20 * 1024 * 1024
+
+
+def _not_public(url: str) -> str:
+    """Why *url* must not be fetched - a host that is this computer or the local network - or "". The addresses come
+    from search results and the pages they lead to: one of them (or a redirect) pointing at 127.0.0.1, the router or
+    a NAS would have SaveSync send requests into the user's own network. A name that cannot be resolved here is let
+    through (a proxy may resolve it; nothing is known to be wrong with it)."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "an address that cannot be read"
+    if parts.scheme.lower() not in ("http", "https"):
+        return f"not a web address ({parts.scheme or 'none'})"
+    host = (parts.hostname or "").strip("[]")
+    if not host:
+        return "no host"
+    if host.lower() in ("localhost", "localhost.localdomain") or host.lower().endswith(".localhost"):
+        return "this computer"
+    try:
+        addrs = [ipaddress.ip_address(host)]
+    except ValueError:
+        # A name: looked up here only when no proxy is set - behind one, the proxy resolves it (and a fake-IP proxy
+        # answers 198.18.x.x for every name, which says nothing about where the request really goes).
+        if urllib.request.getproxies():
+            return ""
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            return ""
+        addrs = []
+        for info in infos:
+            try:
+                addrs.append(ipaddress.ip_address(info[4][0].split("%", 1)[0]))
+            except ValueError:
+                pass
+    for a in addrs:
+        if _local_address(a):
+            return f"a local or reserved address ({a})"
+    return ""
+
+
+def _local_address(a) -> bool:
+    """This computer or the local network, by name of network - an explicit list, not ``not is_global``: that also
+    takes in 198.18.0.0/15 (where fake-IP DNS proxies put every name) and the carrier-grade NAT range, and the
+    scraping of whoever uses one would come back empty without a word."""
+    import ipaddress
+    if getattr(a, "ipv4_mapped", None) is not None:
+        a = a.ipv4_mapped
+    if a.is_loopback or a.is_link_local or a.is_unspecified or a.is_multicast:
+        return True
+    if a.version == 4:
+        return any(a in ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "0.0.0.0/8"))
+    return a in ipaddress.ip_network("fc00::/7")
+
+
+class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to a public web address (see _not_public)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        why = _not_public(newurl)
+        if why:
+            raise urllib.error.HTTPError(newurl, code, f"redirect refused: {why}", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _CappedResponse:
+    """The response, read no further than MAX_RESPONSE_BYTES: past it read() raises instead of filling memory."""
+
+    def __init__(self, resp, cap: int = MAX_RESPONSE_BYTES):
+        self._resp = resp
+        self._cap = cap
+        self._got = 0
+
+    def read(self, amt=None):
+        if amt is None or amt < 0:
+            data = self._resp.read(self._cap - self._got + 1)
+        else:
+            data = self._resp.read(amt)
+        self._got += len(data)
+        if self._got > self._cap:
+            self._resp.close()
+            raise ValueError(f"response larger than {self._cap // (1024 * 1024)} MB - not read")
+        return data
+
+    def __getattr__(self, name):
+        return getattr(self._resp, name)
+
+    def __iter__(self):                  # (line by line, as the response itself: within the same cap)
+        while True:
+            line = self._resp.readline(self._cap - self._got + 1)
+            if not line:
+                return
+            self._got += len(line)
+            if self._got > self._cap:
+                self._resp.close()
+                raise ValueError(f"response larger than {self._cap // (1024 * 1024)} MB - not read")
+            yield line
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._resp.close()
+        return False
+
+
+def _urlopen(url_or_req, timeout, context):
+    url = url_or_req.full_url if isinstance(url_or_req, urllib.request.Request) else str(url_or_req)
+    why = _not_public(url)
+    if why:
+        raise urllib.error.URLError(f"not fetched: {why}")
+    https = urllib.request.HTTPSHandler(context=context) if context is not None else urllib.request.HTTPSHandler()
+    opener = urllib.request.build_opener(_PublicRedirectHandler(), https)
+    return _CappedResponse(opener.open(url_or_req, timeout=timeout))
+
+
 def open_url(url_or_req, timeout: float = 10):
-    """urllib.request.urlopen with automatic trust-store fallback.
+    """urllib.request.urlopen with automatic trust-store fallback - for public web addresses only (a host on this
+    computer or the local network is refused, also when a redirect leads there: _not_public) and with the body
+    read no further than MAX_RESPONSE_BYTES.
 
     Raises exactly what urlopen raises; the fallback only engages on
     certificate-verification failures and never weakens verification.
@@ -110,7 +234,7 @@ def open_url(url_or_req, timeout: float = 10):
     global _preferred_ctx
     preferred = _preferred_ctx
     try:
-        return urllib.request.urlopen(url_or_req, timeout=timeout, context=preferred)
+        return _urlopen(url_or_req, timeout, preferred)
     except (urllib.error.URLError, ssl.SSLCertVerificationError) as e:
         if not _is_cert_verify_error(e):
             raise
@@ -118,7 +242,7 @@ def open_url(url_or_req, timeout: float = 10):
         alt = _get_certifi_context() if preferred is None else None
         if alt is preferred:        # no certifi available → nothing to try
             raise
-        resp = urllib.request.urlopen(url_or_req, timeout=timeout, context=alt)
+        resp = _urlopen(url_or_req, timeout, alt)
         with _lock:
             _preferred_ctx = alt
         which = "bundled certifi CA store" if alt is not None else "OS trust store"  # i18n-ignore (log text)

@@ -30,11 +30,14 @@ def message_box_window_modal(
     buttons,
     default_button: QMessageBox.StandardButton | None = None,
     button_texts: dict | None = None,
+    checkbox=None,
 ):
     """QMessageBox with custom button texts, only parent window modal.
 
     Standard buttons (Yes/No/Cancel/Close) are automatically translated
     via the i18n dictionary unless explicitly overridden by *button_texts*.
+    *checkbox*: a QCheckBox shown under the text (QMessageBox.setCheckBox);
+    the caller reads its state after the box has closed.
     """
     msg = QMessageBox(parent)
     msg.setWindowModality(Qt.WindowModality.WindowModal)
@@ -42,6 +45,8 @@ def message_box_window_modal(
     msg.setWindowTitle(title)
     msg.setText(text)
     msg.setStandardButtons(buttons)
+    if checkbox is not None:
+        msg.setCheckBox(checkbox)
     if default_button is not None:
         msg.setDefaultButton(default_button)
     # Merge caller overrides on top of automatic translations
@@ -71,6 +76,27 @@ def question_window_modal(
     return message_box_window_modal(
         parent, QMessageBox.Icon.Question, title, text, buttons, default_button, button_texts
     )
+
+
+def question_with_checkbox_window_modal(
+    parent,
+    title: str,
+    text: str,
+    checkbox_text: str,
+    checked: bool = False,
+    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+    default_button: QMessageBox.StandardButton | None = None,
+    button_texts: dict | None = None,
+):
+    """question_window_modal with a check box under the text: ``(reply, ticked)``."""
+    from PySide6.QtWidgets import QCheckBox
+    box = QCheckBox(checkbox_text)
+    box.setChecked(checked)
+    reply = message_box_window_modal(
+        parent, QMessageBox.Icon.Question, title, text, buttons, default_button, button_texts,
+        checkbox=box,
+    )
+    return reply, box.isChecked()
 
 
 def warning_window_modal(parent, title: str, text: str):

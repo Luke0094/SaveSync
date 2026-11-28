@@ -355,6 +355,83 @@ _FORUM_IMG_RE = re.compile(r'(<a\b[^>]*>)?\s*(<img\b[^>]*>)', re.IGNORECASE)
 _IMG_FILE_RE = re.compile(r'\.(?:jpe?g|png|webp|gif|avif)(?:$|\?)', re.IGNORECASE)
 
 
+# What a forum (XenForo) puts IN PLACE of content a visitor who is not signed in may not see: a spoiler, a link, a
+# picture. Not the content - the server never sends that to anyone signed out - and never part of a description
+# or a labelled field.
+_GUEST_NOTICE_RE = re.compile(
+    r"You (?:don['’]t|do not) have permission to view the spoiler content\.?"  # i18n-ignore (page text to match)
+    r"|Log in or register now\.?"  # i18n-ignore (page text to match)
+    r"|You must be (?:registered|logged in)(?: in)? (?:to|for) (?:see|view) (?:the |this )?"  # i18n-ignore (page text)
+    r"(?:links?|images?|pictures?|attachments?|content|spoiler)\.?",  # i18n-ignore (page text to match)
+    re.IGNORECASE)
+
+
+# An emoji drawn as a picture - forums turn every 💦 into one (twemoji's "svg/1f4a6.svg", joypixels' PNGs): never a
+# game's cover or screenshot. Its file is named after the character (1F000-1FAFF: the emoji block - a digits-only
+# code such as "2764" is not taken, it could be a picture named after a year), or it comes from an emoji set.
+_EMOJI_FILE_RE = re.compile(r'^(?:emoji_u)?1f[0-9a-f]{3}(?:[-_][0-9a-f]{2,6})*\.(?:svg|png|gif|webp)$', re.IGNORECASE)
+_EMOJI_SET_RE = re.compile(r'(?:twemoji|joypixels|emojione|openmoji|noto-emoji|/emojis?/|/smilies/|/emoticons?/)',
+                           re.IGNORECASE)
+
+
+def _is_emoji_image(src: str) -> bool:
+    src = (src or "").strip()
+    if not src:
+        return False
+    name = src.split("?", 1)[0].split("#", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+    return bool(_EMOJI_FILE_RE.match(name) or _EMOJI_SET_RE.search(src))
+
+
+_SITE_CHROME_DIRS_RE = re.compile(r'^/(?:assets|styles|static|data/assets|images|img|theme|themes|skins?)/',
+                                  re.IGNORECASE)
+
+
+def _site_chrome_image(src: str, page_url: str) -> bool:
+    """A picture of the site itself - its own folders of interface pictures (/assets/, /styles/, /data/assets/, …)
+    on its own address: a logo, a banner, the placeholder a forum shows a signed-out visitor where a posted picture
+    is - never a game's cover or screenshot. A posted picture is an attachment, or lives on an image host."""
+    try:
+        from urllib.parse import urljoin as _uj, urlsplit as _us
+        p, page = _us(_uj(page_url or "", src or "")), _us(page_url or "")
+    except ValueError:
+        return False
+    host, own = (p.hostname or "").lower(), (page.hostname or "").lower()
+    if not host or "attachment" in host or "/attachments/" in (p.path or "").lower():
+        return False
+
+    def _base(h):                            # (example.com for www./static./cdn.example.com)
+        parts = h.split(".")
+        return ".".join(parts[-2:]) if len(parts) >= 2 else h
+    return _base(host) == _base(own) and bool(_SITE_CHROME_DIRS_RE.search(p.path or ""))
+
+
+def _forum_thread_start_date(html: str) -> str:
+    """When a forum thread was started: the date in its description line under the title (XenForo's
+    ``p-description``), else the first post's - the original post, like JSON-LD's datePublished, for a page that
+    does not carry that. "" when the page shows neither (not a forum thread)."""
+    m = re.search(r'class=["\'][^"\']*\bp-description\b[^"\']*["\'][\s\S]{0,3000}?<time\b[^>]*\bdatetime=["\']([^"\']+)',
+                  html or "", re.IGNORECASE)
+    if not m:
+        # (an <article> whose class has "message" as a word of its own - not "message-body", "message-list")
+        m = re.search(r'<article\b[^>]*class=["\'](?:[^"\']*\s)?message(?:\s[^"\']*)?["\'][\s\S]{0,6000}?<time\b[^>]*'
+                      r'\bdatetime=["\']([^"\']+)', html or "", re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
+def _strip_guest_notices(text: str, sep: str = " ") -> str:
+    """*text* without a forum's signed-out notices (_GUEST_NOTICE_RE, and the gated-link placeholders of
+    common._FORUM_GATED_RE), and without what they leave behind: a spoiler caption alone on its line. *sep* takes
+    their place - a line end in a post about to be split into its labelled fields, where a notice ends the value
+    it follows ("Developer: Name <notice> link captions")."""
+    from core.game_sources.common import _FORUM_GATED_RE
+    if not text or not (_GUEST_NOTICE_RE.search(text) or _FORUM_GATED_RE.search(text)):
+        return text
+    out = _FORUM_GATED_RE.sub(sep, _GUEST_NOTICE_RE.sub(sep, text))
+    out = re.sub(r"(?im)^[ \t]*(?:spoilers?[ \t]*:?)?[ \t]*\n", "", out)       # (an emptied spoiler line)
+    out = re.sub(r"[^\S\n]{2,}", " ", out)
+    return out.strip()
+
+
 def _forum_screenshots(post_html: str) -> list:
     """The pictures posted in a forum thread's first message, as ``(thumbnail,
     full size)`` pairs. XenForo marks a posted picture ``bbImage`` and keeps
@@ -741,15 +818,23 @@ def _fetch_html_ex(url: str, timeout: int = 12,
     req = urllib.request.Request(url, headers=hdrs)
     try:
         with _open_url(req, timeout=timeout) as r:
-            return r.status, _decode(r.read(), r.headers)
+            status, body, headers = r.status, _decode(r.read(), r.headers), r.headers
     except urllib.error.HTTPError as e:
         try:
-            return e.code, _decode(e.read(), e.headers)
+            status, body, headers = e.code, _decode(e.read(), e.headers), e.headers
         except Exception:
             return e.code, ""
     except Exception as e:
         logger.debug(f"_fetch_html {url[:60]}: {e}")
         return 0, ""
+    # An anti-bot wall: in a search the user started, they may pass it in their browser (core.browser_check);
+    # anywhere else - or when they let the countdown run out - the page is skipped, as before.
+    from core import browser_check
+    if browser_check.is_wall(status, body, headers):
+        html = browser_check.page_through_browser(url)
+        if html:
+            return 200, html
+    return status, body
 
 
 def _fetch_html(url: str, timeout: int = 12,
@@ -1389,7 +1474,7 @@ def _scrape_opengraph(url: str, html: Optional[str] = None) -> Optional[GameInfo
     if not title and not _url_is_dlsite:
         return None
 
-    _raw_description = _meta("og:description", "description", "twitter:description")
+    _raw_description = _strip_guest_notices(_meta("og:description", "description", "twitter:description"))
     description = _raw_description[:600]
     # DLsite OG description is often the site-wide shop blurb — drop it
     # early so the work body / JSON-LD can fill a real synopsis instead.
@@ -1451,8 +1536,10 @@ def _scrape_opengraph(url: str, html: Optional[str] = None) -> Optional[GameInfo
 
         def _resolve_src(src: str) -> str | None:
             src = src.strip()
-            if _SKIP_IMG.search(src):
+            if _SKIP_IMG.search(src) or _is_emoji_image(src):
                 return None
+            if _op_html and _site_chrome_image(src, url):
+                return None                  # (a forum's own pictures: its placeholder where a post's picture is)
             if src.startswith("//"):
                 return "https:" + src
             if src.startswith("/"):
@@ -1528,13 +1615,18 @@ def _scrape_opengraph(url: str, html: Optional[str] = None) -> Optional[GameInfo
                     r'(?:png|jpg|jpeg|webp|gif|avif|bmp)(?:\?[^"\']*)?)\1',
                     _op_html, _re.IGNORECASE,
                 ):
+                    if _re.search(r'class=["\'][^"\']*\b(?:smilie|emoji)', _im.group(0), _re.IGNORECASE):
+                        continue             # (an emoji the forum drew as a picture)
                     src = _resolve_src(_im.group(2))
                     if src:
                         image_url = src
                         break
 
-        # Pass 1: URLs ending in known image extensions (whole page)
-        if not image_url:
+        # Pass 1: URLs ending in known image extensions (whole page). Never on a forum thread: there the cover is the
+        # first post's picture or there is none - anything else on the page (a banner, the site's own pictures,
+        # another poster's) is not the game's, and a first post a signed-out visitor sees without its pictures
+        # used to hand the search one of those.
+        if not image_url and not _op_html:
             for m in _re.finditer(
                 r'<img[^>]+src=([\'"])(.*?\.(?:png|jpg|jpeg|webp|gif|avif|bmp))(?:\?[^\1]*)?\1',
                 html, _re.IGNORECASE,
@@ -1544,8 +1636,9 @@ def _scrape_opengraph(url: str, html: Optional[str] = None) -> Optional[GameInfo
                     image_url = src
                     break
 
-        # Pass 2: any img src with a path that looks like an image (no extension needed, CDNs)
-        if not image_url:
+        # Pass 2: any img src with a path that looks like an image (no extension needed, CDNs) - not on a forum
+        # thread either (see Pass 1)
+        if not image_url and not _op_html:
             _IMG_ANY_RE = _re.compile(
                 r'<img[^>]+src=([\'"])((?:https?:)?//[^\1]{10,})?\1',
                 _re.IGNORECASE,
@@ -1564,8 +1657,9 @@ def _scrape_opengraph(url: str, html: Optional[str] = None) -> Optional[GameInfo
                     image_url = src
                     break
 
-        # Pass 3: last resort — first img with an absolute http(s) src that isn't tiny
-        if not image_url:
+        # Pass 3: last resort — first img with an absolute http(s) src that isn't tiny - not on a forum thread
+        # either (see Pass 1: it took an emoji of the page, svg/1f4a6.svg, for a thread's cover)
+        if not image_url and not _op_html:
             for m in _re.finditer(
                 r'<img[^>]+src=([\'"])(https?://[^\'"]+?\.\w{2,5}(?:[?#]\S*?)?)\1',
                 html, _re.IGNORECASE
@@ -2006,6 +2100,8 @@ def _scrape_opengraph(url: str, html: Optional[str] = None) -> Optional[GameInfo
         _pt = re.sub(r'<br\s*/?>|</(?:p|div|li|tr)>', '\n', _pt, flags=re.IGNORECASE)
         _pt = re.sub(r'<[^>]+>', ' ', _pt)
         _post_text = _decode_entities(_pt)
+        # (before the labelled parse: a notice in place of a "Genre:" spoiler would become that field's value)
+        _post_text = _strip_guest_notices(_post_text, sep="\n")
         _post_text = re.sub(r'[^\S\n]+', ' ', _post_text)
         _post_text = re.sub(r' ?\n[ \n]*', '\n', _post_text).strip()
 
@@ -2026,7 +2122,9 @@ def _scrape_opengraph(url: str, html: Optional[str] = None) -> Optional[GameInfo
         # Release Date on these threads can mean commercial launch OR the
         # current-build publish date; datePublished is the thread's original
         # post. Whichever comes first chronologically is the year we keep.
-        _picked = _earliest_forum_date(_forum_rd, *(ld_forum_dates or []))
+        # (the thread's start date only on a page that IS a forum thread - its first post found above)
+        _picked = _earliest_forum_date(_forum_rd, *(ld_forum_dates or []),
+                                       _forum_thread_start_date(html) if _post_html else "")
         if _picked:
             release_date = release_date or _picked
         if not genres and _forum.get("tags"):
@@ -2034,7 +2132,7 @@ def _scrape_opengraph(url: str, html: Optional[str] = None) -> Optional[GameInfo
         if not languages and _forum.get("languages"):
             languages = _forum["languages"]
     elif ld_forum_dates and not release_date:
-        release_date = ld_forum_dates[0]
+        release_date = _earliest_forum_date(*ld_forum_dates, _forum_thread_start_date(html) if _post_html else "")
 
     # Last resort for forum threads: the thread's native tag list (XenForo
     # "tagItem" anchors under the title). It lives OUTSIDE the post body —
@@ -2053,7 +2151,8 @@ def _scrape_opengraph(url: str, html: Optional[str] = None) -> Optional[GameInfo
                 break   # safety bound against a pathological page, not a content cap
 
     # Safety net: whatever path produced the description, a leftover leading
-    # "Overview:" / "Description:"-style label is never part of the text.
+    # "Overview:" / "Description:"-style label is never part of the text - nor a signed-out notice.
+    description = _strip_guest_notices(description)
     if description:
         description = re.sub(
             r'^\s*(?:overview|description|story|synopsis|plot)\s*:\s*',
@@ -2132,8 +2231,12 @@ def _scrape_opengraph(url: str, html: Optional[str] = None) -> Optional[GameInfo
         _shots = _itch_screenshots(html)
     else:
         _shots = _forum_screenshots(_post_html) if _post_html else []
-        if not _shots:
+        if not _shots and not _post_html:
+            # (a page's gallery - never on a forum thread: there only the first post's pictures are the game's)
             _shots = _gallery_screenshots(html)
+        _shots = [(th, full) for th, full in _shots
+                  if not _is_emoji_image(full) and not _is_emoji_image(th)
+                  and not (_post_html and (_site_chrome_image(full, url) or _site_chrome_image(th, url)))]
     # Relative and protocol-relative links are resolved against the page.
     _shots = [(urllib.parse.urljoin(url, th), urllib.parse.urljoin(url, full))
               for th, full in _shots]
@@ -2558,13 +2661,16 @@ def _searx_http_get(
     import zlib
 
     def _decode(resp) -> str:
+        from core.net import MAX_RESPONSE_BYTES
         data = resp.read()
         enc = (resp.headers.get("Content-Encoding") or "").lower()
         try:
+            # Unpacked no further than the response cap: the instances are public ones off a crowd-sourced list, and a
+            # few MB of gzip can unpack to gigabytes.
             if "gzip" in enc:
-                data = gzip.decompress(data)
+                data = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data, MAX_RESPONSE_BYTES)
             elif "deflate" in enc:
-                data = zlib.decompress(data, -zlib.MAX_WBITS)
+                data = zlib.decompressobj(-zlib.MAX_WBITS).decompress(data, MAX_RESPONSE_BYTES)
         except Exception:
             pass
         return data.decode("utf-8", errors="replace")

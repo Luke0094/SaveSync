@@ -161,6 +161,8 @@ def merge_entry_into(keep, absorb, icon_path: str = "") -> dict:
             ids.add(review_identity(r))
             reviews.append(r)
     keep.reviews = sorted(reviews, key=lambda r: str((r or {}).get("at") or ""), reverse=True)
+    # (versions typed by hand, per program: both cards', the kept one winning on a program both name)
+    keep.version_overrides = {**(absorb.version_overrides or {}), **(keep.version_overrides or {})}
     for attr in ("description", "developer", "release_year", "store_url", "category", "engine", "appid"):
         if not getattr(keep, attr, "") and getattr(absorb, attr, ""):
             setattr(keep, attr, getattr(absorb, attr))

@@ -108,10 +108,11 @@ def _ping_primary_instance() -> bool:
             ERROR_PIPE_BUSY = 231
             INVALID = ctypes.c_void_p(-1).value
             path = "\\\\.\\pipe\\" + name
-            handle = k32.CreateFileW(path, GENERIC_WRITE, 0, None, OPEN_EXISTING, 0, None)
+            SQOS_IDENTIFICATION = 0x00100000 | 0x00010000     # (identification only: see main._ping_running_instance)
+            handle = k32.CreateFileW(path, GENERIC_WRITE, 0, None, OPEN_EXISTING, SQOS_IDENTIFICATION, None)
             if handle in (None, INVALID) and ctypes.get_last_error() == ERROR_PIPE_BUSY:
                 k32.WaitNamedPipeW(path, 1000)
-                handle = k32.CreateFileW(path, GENERIC_WRITE, 0, None, OPEN_EXISTING, 0, None)
+                handle = k32.CreateFileW(path, GENERIC_WRITE, 0, None, OPEN_EXISTING, SQOS_IDENTIFICATION, None)
             if handle in (None, INVALID):
                 return False
             k32.CloseHandle(handle)
@@ -141,6 +142,27 @@ def _show_and_exit(msg: str):
     sys.exit(1)
 
 
+def _handoff():
+    import instance_handoff       # (bundled: main.py imports it; standard library only)
+    return instance_handoff
+
+
+def _take_over(wait_lock) -> bool:
+    """instance_handoff.take_over - and, should anything go wrong there (the module not bundled, an error), the
+    running copy is kept, as before: never a launch that fails to start."""
+    try:
+        return _handoff().take_over(wait_lock)
+    except Exception:
+        return False
+
+
+def _clear_legacy() -> bool:
+    try:
+        return _handoff().clear_legacy()
+    except Exception:
+        return True
+
+
 def _check_single_instance():
     """Acquire an OS-native single-instance lock before main.py loads."""
 
@@ -153,10 +175,22 @@ def _check_single_instance():
         # overwrite the thread-local error before we can read it.
         import ctypes
         _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-        mutex_name = "Global\\SaveSyncSingleInstance"
+        # Per session and per user (must stay in sync with main._single_instance_mutex_name): one fixed name in
+        # "Global\" could be taken first by any other account, and SaveSync would refuse to start.
+        import re
+        _user = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
+        mutex_name = "Local\\SaveSyncSingleInstance-" + re.sub(r"\W+", "_", _user)
+        _kernel32.CreateMutexW.restype = ctypes.c_void_p
+        _kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+        _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         handle = _kernel32.CreateMutexW(None, True, mutex_name)
         last_error = ctypes.get_last_error()
         if last_error == 183:  # ERROR_ALREADY_EXISTS
+            # A newer version takes over from the copy running when the user agrees (instance_handoff.py, also what
+            # main.py runs from source); the handle is the running copy's mutex, owned once that copy has ended.
+            if handle and _take_over(lambda s: _handoff().wait_mutex(handle, s)):
+                sys._savesync_mutex = handle
+                return
             if handle:
                 _kernel32.CloseHandle(handle)
             # Second launch = "show me the app": ping the running instance's
@@ -164,6 +198,13 @@ def _check_single_instance():
             # Windows, QLocalServer elsewhere) and exit silently. Falls back
             # to the message box when the ping can't be delivered. Name must
             # stay in sync with main._instance_show_name.
+            if _ping_primary_instance():
+                _close_splash()
+                sys.exit(0)
+            _show_and_exit(_get_localised_msg())
+        if not _clear_legacy():     # (a 1.5.3 or earlier, other lock names, that the user keeps: shown, as above)
+            _kernel32.ReleaseMutex(handle)
+            _kernel32.CloseHandle(handle)
             if _ping_primary_instance():
                 _close_splash()
                 sys.exit(0)
@@ -183,10 +224,18 @@ def _check_single_instance():
         import tempfile
         data_dir = os.path.dirname(_get_config_path())
         user = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
-        lock_path = os.path.join(tempfile.gettempdir(), "SaveSyncLock-" + re.sub(r"\W+", "_", user))
+        # (the user's private runtime directory when there is one - must stay in sync with main._unix_lock_path)
+        _runtime = os.environ.get("XDG_RUNTIME_DIR") or ""
+        _base = _runtime if _runtime and os.path.isdir(_runtime) else tempfile.gettempdir()
+        lock_path = os.path.join(_base, "SaveSyncLock-" + re.sub(r"\W+", "_", user))
         try:
             os.makedirs(data_dir, exist_ok=True)
-            fh = open(lock_path, "a+")
+            # Never through a symbolic link, and only this user's own file (main._open_own_lock_file).
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            if hasattr(os, "getuid") and os.fstat(fd).st_uid != os.getuid():
+                os.close(fd)
+                raise OSError("the lock file belongs to another user")
+            fh = os.fdopen(fd, "r+")
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             # Write PID
             fh.seek(0)
@@ -222,7 +271,20 @@ def _take_over_sentinel():
     sentinel = os.path.join(data_dir, ".savesync.running")
     try:
         # Keep handle alive — prevents file delete from other processes
-        sys._savesync_sentinel_fh = open(sentinel, "a")
+        fh = open(sentinel, "a+")
+        # The pid in it names the process that holds it (the Linux Tcl check reads it): Tcl's, i.e. this one's
+        # bootloader - unless Tcl left the file alone because another copy held it then (instance_handoff took
+        # over), and the file is new or that copy's.
+        try:
+            fh.seek(0)
+            pid = fh.read().strip()
+            if pid not in (str(os.getpid()), str(os.getppid())):
+                fh.truncate(0)
+                fh.write(str(os.getpid()))
+                fh.flush()
+        except (OSError, ValueError):
+            pass
+        sys._savesync_sentinel_fh = fh
         sys._savesync_sentinel_path = sentinel
     except OSError:
         pass

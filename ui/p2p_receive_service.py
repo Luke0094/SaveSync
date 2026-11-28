@@ -948,13 +948,12 @@ class P2pReceiveService(QObject):
             self.changed.emit()
             return
         exp = self.expected
-        if exp is not None:
-            # Taken from a friend's chat: marked as coming from the Internet,
-            # like a browser's download, so Windows's own checks apply when any
-            # of it is opened.
-            from core.p2p import attachments as _a
-            for rel in rels:
-                _a.mark_from_internet(Path(dest) / rel)
+        # Every file received is marked as coming from the Internet, like a browser's download, so Windows's own
+        # checks (SmartScreen, Office's Protected View) apply when any of it is opened - not only a chat's
+        # attachments: an offer on a shared token comes from the same other computer.
+        from core.p2p import attachments as _a
+        for rel in rels:
+            _a.mark_from_internet(Path(dest) / rel)
         size = 0
         for rel in rels:
             try:

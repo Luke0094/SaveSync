@@ -175,6 +175,48 @@ _CONTAINER_DIR_NAMES = frozenset({
     'appdata', 'local', 'roaming', 'locallow',
 })
 
+# A DLsite product code and nothing else ("RJ01234567"): it identifies a release, it does not name a game.
+_DLSITE_CODE_ONLY_RE = re.compile(r'^(?:RJ|RE|VJ)\d{4,10}$', re.IGNORECASE)
+_DLSITE_CODE_RE = re.compile(r'(?<![A-Za-z0-9])(?:RJ|RE|VJ)\d{4,10}(?![0-9])', re.IGNORECASE)
+
+
+def dlsite_code_near(exe_path: str) -> str:
+    """The DLsite product code a program's own file name carries ("RJ01234567.exe", "SomeGame_RJ01234567.exe"),
+    upper-cased, or "". For the web search, which goes straight to the product page with one."""
+    try:
+        m = _DLSITE_CODE_RE.search(Path(exe_path).stem)
+    except (OSError, ValueError, TypeError):
+        return ""
+    return m.group(0).upper() if m else ""
+
+
+# The folders that hold the user accounts: Users (Windows, macOS) and home (Linux).
+_PROFILE_PARENT_NAMES = frozenset({'users', 'home'})
+_HOME_KEY: Optional[str] = None
+
+
+def is_user_profile_dir(path) -> bool:
+    """*path* is a user's own folder - right below Users or home, or this user's home wherever it is.
+
+    Its name is the account's, usually the person's, and never a game's title. The walks up from a game's
+    executable (install_folder_title, find_version_near, the web search's folder hint) stop when they reach it:
+    with "Users" itself listed as a container but not the folder right below it, a game whose folders were all
+    generic ("Desktop/Game/Game.exe", "Downloads/Game.exe") was named after the account - and that name went into
+    the library, the backup folder, and the web search's query."""
+    global _HOME_KEY
+    try:
+        p = Path(path)
+        if p.parent != p and p.parent.name.casefold() in _PROFILE_PARENT_NAMES:
+            return True
+        if _HOME_KEY is None:
+            try:
+                _HOME_KEY = os.path.normcase(str(Path.home()))
+            except (RuntimeError, OSError, KeyError):
+                _HOME_KEY = ""
+        return bool(_HOME_KEY) and os.path.normcase(str(p)) == _HOME_KEY
+    except (OSError, ValueError, TypeError):
+        return False
+
 
 def resolve_case_insensitive(path_input: Union[str, Path]) -> Path:
     """Resolve a filesystem path case-insensitively on case-sensitive filesystems (ext4/btrfs).
@@ -408,7 +450,20 @@ def derive_display_name(exe_path: str, fallback: str = "") -> str:
         # which is not the title: its title is the install folder, three levels above it.
         unreal_root = _unreal_install_root(exe_path)
         if stem and stem.lower() not in _GENERIC_EXE_STEMS and unreal_root is None:
-            return spaced_title(stem)
+            # The program's own name, cleaned the way a folder's is: the version and the DLsite code it may carry
+            # are not the title ("SomeGame_v1.05", "RJ01234567_SomeGame" -> "SomeGame") - they are read
+            # from it instead (find_version_near, the web search's code hint). A name that is nothing but a code
+            # ("RJ01234567.exe") says no title at all: the folder does.
+            # An abbreviation ("ab-eng.exe" -> "ab") is no title either when the folder has a full one: three
+            # letters or digits or fewer - the same floor the web search sets for a hint worth sending.
+            cleaned = _clean_ancestor_folder_name(stem)
+            from core.constants import match_slug, slug_weight
+            if (cleaned and cleaned.lower() not in _GENERIC_EXE_STEMS
+                    and not _DLSITE_CODE_ONLY_RE.match(cleaned)):
+                if slug_weight(match_slug(cleaned)) > 3:
+                    return spaced_title(cleaned)
+                return spaced_title(install_folder_title(exe_path) or cleaned)
+            return spaced_title(install_folder_title(exe_path) or fallback or stem)
         # Generic stem → nearest meaningful ancestor folder name
         return spaced_title(install_folder_title(exe_path) or fallback or stem)
     except (OSError, ValueError):
@@ -431,12 +486,14 @@ def install_folder_title(exe_path: str, past_containers: bool = True) -> str:
         unreal_root = _unreal_install_root(exe_path)
         cur = unreal_root if unreal_root is not None else p.parent
         while cur != cur.parent:
+            if is_user_profile_dir(cur):
+                return ""           # a user's own folder: the game's folders ran out below it (see is_user_profile_dir)
             n = cur.name.strip()
             nl = n.lower()
             if n and nl not in _GENERIC_EXE_STEMS and nl not in _CONTAINER_DIR_NAMES:
                 best = _clean_ancestor_folder_name(n)
                 grandparent = cur.parent
-                if grandparent != grandparent.parent:
+                if grandparent != grandparent.parent and not is_user_profile_dir(grandparent):
                     pn = grandparent.name.strip()
                     pnl = pn.lower()
                     if pn and pnl not in _GENERIC_EXE_STEMS and pnl not in _CONTAINER_DIR_NAMES:
@@ -470,6 +527,8 @@ def find_version_near(exe_path: str) -> str:
     try:
         cur = Path(exe_path).parent
         while cur != cur.parent:
+            if is_user_profile_dir(cur):
+                break               # the same boundary as install_folder_title: an account is not a release
             n = cur.name.strip()
             if n:
                 token = extract_version_token(n)
@@ -482,7 +541,7 @@ def find_version_near(exe_path: str) -> str:
                 # release case above), then stop: anything past that
                 # belongs to some other, unrelated ancestor.
                 parent_dir = cur.parent
-                if parent_dir != parent_dir.parent:
+                if parent_dir != parent_dir.parent and not is_user_profile_dir(parent_dir):
                     pn = parent_dir.name.strip()
                     if pn:
                         token = extract_version_token(pn)
@@ -492,7 +551,13 @@ def find_version_near(exe_path: str) -> str:
             cur = cur.parent
     except (OSError, ValueError):
         pass
-    return ""
+    # The folders say none: the program's own file name may ("SomeGame_v1.05.exe"). Its NAME only - the version
+    # written inside an executable is, for most of these games, the engine's runtime (WOLF, NW.js, Unity…), not
+    # the game's, and is never read.
+    try:
+        return extract_version_token(Path(exe_path).stem)
+    except (OSError, ValueError, TypeError):
+        return ""
 
 
 def display_name_for_added_file(path: str) -> str:

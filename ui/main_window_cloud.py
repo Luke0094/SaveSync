@@ -356,13 +356,21 @@ class CloudFlowsMixin:
                 # destination would be rebuilt from whatever it happened to
                 # hold rather than from what the archive recorded.
                 newest = bm.newest_archive_row(backs) or backs[0]
+                from core.registry_saves import is_registry_path
+                from core.zip_guard import save_root_refused
+                _row_is_local = (getattr(newest, "origin", "local") or "local") == "local"
                 for p, chain, dest, from_origin in self._row_destinations(entry, newest):
+                    if is_registry_path(p) and not _row_is_local:
+                        # A registry key named by another PC's or a friend's backup: made one of this game's save
+                        # paths, a restore could rewrite that whole key - it is never taken from there.
+                        continue
                     if from_origin:
                         # No chain: the place a removed game's own backup was taken from. Only LINKING (nothing is restored, so nothing else
                         # will say where the saves are) registers it, and only where the files really are - the comparison that allowed the
                         # link looked right there. A restore finds its own place, as it always did.
-                        from core.registry_saves import is_registry_path
                         dest = p if (not restore and (is_registry_path(p) or Path(p).exists())) else ""
+                    if dest and not is_registry_path(dest) and save_root_refused(dest):
+                        continue        # (not a place saves can go: see core.zip_guard.save_root_refused)
                     if not dest:
                         # Keep the chain for later rebases / restore; do NOT
                         # register the archive copy as the live save folder.

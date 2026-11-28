@@ -11,6 +11,57 @@ from typing import Optional
 from i18n import t
 
 
+_SECRET_FILE_MAGIC = b"SSENC1\n"
+
+
+def write_secret_text(path, text: str) -> None:
+    """Write a provider's token file (Google's token, MSAL's cache) encrypted, the way the credential store keeps
+    logins - not as plain JSON readable by anything that copies the data folder (a backup, a roaming profile, a disk
+    image). Restricted to the owner as before. Written beside, read back and compared before it replaces the file,
+    so a failed encryption can never leave a token that cannot be read. Raises when there is no key: a token is not
+    written in plain text instead."""
+    import os
+    from pathlib import Path
+    from core.credentials import _derive_encryption_key, encrypt_data
+    path = Path(path)
+    blob = _SECRET_FILE_MAGIC + encrypt_data(text.encode("utf-8"), _derive_encryption_key())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(blob)
+    if _decode_secret(tmp.read_bytes()) != text:
+        tmp.unlink(missing_ok=True)
+        raise OSError(f"{path.name}: the encrypted copy did not read back the same - not replaced")
+    os.replace(tmp, path)
+    restrict_file_acl(path)
+
+
+def _decode_secret(data: bytes) -> str:
+    if data.startswith(_SECRET_FILE_MAGIC):
+        from core.credentials import _derive_encryption_key, decrypt_data
+        return decrypt_data(data[len(_SECRET_FILE_MAGIC):], _derive_encryption_key()).decode("utf-8")
+    return data.decode("utf-8")
+
+
+def read_secret_text(path) -> str:
+    """A provider's token file as text - encrypted (write_secret_text) or, written by an older version, plain. A
+    plain one is encrypted in place at once (best effort: left as it was when that cannot be done)."""
+    from pathlib import Path
+    path = Path(path)
+    data = path.read_bytes()
+    text = _decode_secret(data)
+    if not data.startswith(_SECRET_FILE_MAGIC):
+        try:
+            write_secret_text(path, text)
+            import logging
+            logging.getLogger(__name__).info(f"{path.name}: plain-text token file encrypted")
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(f"{path.name}: could not encrypt the plain-text token file: {e}")
+    return text
+
+
 def restrict_file_acl(path) -> None:
     """Restrict a credential/token file to the current user.
 
@@ -36,8 +87,9 @@ def restrict_file_acl(path) -> None:
         # (console=False), so without it every icacls run — e.g. a token
         # refresh during the startup provider connect — flashes a console
         # window for an instant.
+        from core import windows_system_exe
         subprocess.run(
-            ["icacls", str(path), "/inheritance:r",
+            [windows_system_exe("icacls.exe"), str(path), "/inheritance:r",
              "/grant:r", f"{username}:(F)"],
             capture_output=True, timeout=10, check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -407,8 +459,16 @@ class SyncProvider(ABC):
                     f"(locally deleted or beyond retention): {sorted(skipped)}"
                 )
 
+            from core.backup import is_safe_backup_id as _safe_bid
+            _unsafe = [e.get("backup_id") for e in remote_entries
+                       if e.get("backup_id") and not _safe_bid(e["backup_id"])]
+            if _unsafe:
+                # (every id becomes a path - here and on disk: one that is not a plain file name is never followed)
+                _log.warning(f"sync_backups: ignoring {len(_unsafe)} remote row(s) whose backup id is not a safe "
+                             f"file name: {_unsafe[:5]}")
             to_download = [e for e in remote_entries
-                           if e.get("backup_id") and e["backup_id"] not in local_ids
+                           if e.get("backup_id") and _safe_bid(e["backup_id"])
+                           and e["backup_id"] not in local_ids
                            and e["backup_id"] not in tombstoned
                            and e["backup_id"] not in doomed]
             for rentry_dict in to_download:
@@ -596,7 +656,10 @@ class SyncProvider(ABC):
             return remote_entries
 
         remote_base = f"SaveSync/backup/{game_folder}"
+        from core.backup import is_safe_backup_id as _safe_bid
         for bid in to_delete:
+            if not _safe_bid(bid):
+                continue        # (an id that is not a plain file name points elsewhere on the provider: never deleted)
             try:
                 self.delete_remote(f"{remote_base}/{bid}.zip")
             except Exception:

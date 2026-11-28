@@ -58,7 +58,19 @@ _DENY_PREFIXES = (
     "software\\wow6432node\\microsoft",
     "software\\wow6432node\\classes",
     "software\\wow6432node\\policies",
+    # Wine/Proton's own settings (DLL overrides, drivers) and Steam's (its exe, its library folders) - never a save.
+    # Not all of Valve: GoldSrc/Source games keep their settings under Software\Valve\<game>.
+    "software\\wine",
+    "software\\valve\\steam",
 )
+
+# A key a backup made elsewhere may restore for a game this PC's library does not list it for (key_named_for_game):
+# never one of these programs' own, whatever the game is called.
+_NEVER_BY_NAME = {
+    "valve", "mozilla", "google", "adobe", "oracle", "javasoft", "python", "pythoncore", "gitforwindows", "7zip",
+    "notepad", "simontatham", "sysinternals", "vmware", "nvidiacorporation", "amd", "intel", "apple", "discord",
+    "epicgames", "ubisoft", "electronicarts", "gog", "goggalaxy", "battlenet", "blizzardentertainment", "riotgames",
+}
 
 # Export sanity caps: a game prefs key is small; anything beyond this is a
 # mis-detection (or registry vandalism) and must not balloon the backup.
@@ -773,7 +785,8 @@ def open_in_regedit(path_str: str) -> bool:
                     0, winreg.KEY_SET_VALUE) as k:
                 winreg.SetValueEx(k, "LastKey", 0, winreg.REG_SZ,
                                   f"Computer\\HKEY_CURRENT_USER\\{subkey}")
-            subprocess.Popen(["regedit.exe"])
+            from core import windows_system_exe
+            subprocess.Popen([windows_system_exe("regedit.exe")])     # (by its full path: see windows_system_exe)
             return True
         except OSError as e:
             logger.warning(f"Could not open regedit at {path_str}: {e}")
@@ -798,13 +811,45 @@ def arc_name_is_registry(arc_name: str) -> bool:
     return arc_name.replace("\\", "/").startswith("__registry__/")
 
 
-def find_registry_value_keys(terms: list[str]) -> list[str]:
-    """Detect Unity-PlayerPrefs-style keys for a game."""
+def _term_slugs(terms) -> set:
     slugs = set()
     for t in terms or []:
         s = match_slug((t or "").lower())
         if len(s) >= 4:
             slugs.add(s)
+    return slugs
+
+
+def key_named_for_game(path_str: str, terms) -> bool:
+    """May a backup made elsewhere (another PC, a friend) restore *path_str* for a game whose own terms (title, exe,
+    appid - from THIS PC's library, never from the backup) are *terms*, when this PC's library does not list the key
+    for it? A restore replaces the key's whole tree, so:
+
+    - the key is the kind detection proposes: HKCU\\Software\\<Vendor> or ...\\<Vendor>\\<Product>, named after the game
+      (the slug of the vendor or the product equals one of its terms), and never one of _NEVER_BY_NAME's programs;
+    - and where it already exists here, detection on this PC finds it for this game too (find_registry_value_keys:
+      the trust that would have added it to the game anyway). Where it does not exist - the game never ran here,
+      the case this is for - nothing is replaced.
+    """
+    subkey = _parse(path_str)
+    if subkey is None:
+        return False
+    parts = subkey.split("\\")
+    if len(parts) not in (2, 3):
+        return False
+    slugs = _term_slugs(terms)
+    names = [match_slug(p.lower()) for p in parts[1:]]
+    if not slugs or names[0] in _NEVER_BY_NAME or not any(n in slugs for n in names):
+        return False
+    if not registry_key_exists(path_str):
+        return True
+    want = subkey.lower()
+    return any((_parse(k) or "").lower() == want for k in find_registry_value_keys(list(terms)))
+
+
+def find_registry_value_keys(terms: list[str]) -> list[str]:
+    """Detect Unity-PlayerPrefs-style keys for a game."""
+    slugs = _term_slugs(terms)
     if not slugs:
         return []
 

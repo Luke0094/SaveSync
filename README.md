@@ -41,6 +41,8 @@ involved at all.
 |---|---|
 | Keep my saves safe: backups, cloud, restore | [Backups & sync](#backups--sync) · [Sync providers](#sync-providers) · [Conflict resolution](#conflict-resolution) |
 | Keep two PCs in step, or merge two cards of one game | [Using more than one PC](#using-more-than-one-pc) · [Programs, versions and merging](#programs-versions-and-merging) |
+| Find, or put back, a game I removed from the library | [Not installed games](#not-installed-games) |
+| Fill a game's details, tags and pictures from the web | [Web metadata search](#web-metadata-search) |
 | Send a save, a file or a folder to a friend | [P2P save transfer](#p2p-save-transfer) → [Sending](#sending) · [Receiving](#receiving) · [Friends](#friends) |
 | Chat with several friends at once | [Group chats](#group-chats) |
 | Hide my address when I send | [Hiding your address](#hiding-your-address) · [Private mode (Tor)](#private-mode-tor) |
@@ -63,6 +65,8 @@ involved at all.
 | [Conflict resolution](#conflict-resolution) | What happens when the cloud and this PC disagree |
 | [Using more than one PC](#using-more-than-one-pc) | Automatic sync of the library and settings, what it asks, keeping a library apart |
 | [Programs, versions and merging](#programs-versions-and-merging) | Several programs on one card, the questions, merging and splitting cards, launch URLs and what Play asks about |
+| [Not installed games](#not-installed-games) | The game's card beside its saves, the Not installed view, removing a game with or without its archive |
+| [Web metadata search](#web-metadata-search) | Where the search looks, how results are matched and applied, pictures, what is sent and how often, batch search |
 | [P2P save transfer](#p2p-save-transfer) | Sending, receiving, settings, friends, group chats, speed, TLS, hiding your address, how it works, privacy |
 | [Save detection](#save-detection) | How candidate folders are scored |
 | [Save editor](#save-editor) | Editing the values inside a save, and the formats it understands |
@@ -120,8 +124,12 @@ Four groups. Each one lists what it covers; open it for the details.
   badge counts pending detections and the notification itself is browsable
   (carousel arrows), no separate window. While nothing is being played the
   same queue is a carousel on the Overview too — add a game or say "don't show
-  again" without the overlay hotkey. It is one queue with two views: an answer
-  given in either is gone from both
+  again" without the overlay hotkey; each game with the same "folder: …" line as
+  the notice and the exe's whole path under it. It is one queue with two views: an
+  answer given in either is gone from both. Programs that are never games are not
+  offered at all: Unix tools shipped on Windows (Git's ls, grep, sed), editors and
+  their extensions, Python and Go tools, installers, uninstallers and updaters,
+  Defender, Office, WSL, launchers' overlays, SaveSync's own helpers
 - **Proton/Wine on Linux** — Windows games save inside their compatibility
   prefix, and SaveSync looks there too
 - **Launcher URL support** — games launched through `steam://`-style URLs are
@@ -135,9 +143,14 @@ Four groups. Each one lists what it covers; open it for the details.
   with no description and no tags is left as it is
 - **The version on the card**: to the right of a card's name, the version of the exe the game runs
   from - the same readout Add/Edit shows beside Engine (the version token in the install folder's
-  name, nothing when there is none). A name or a version too long for its space slides back and forth
+  name, nothing when there is none). That field can be typed in, like Engine: a version SaveSync
+  doesn't find, or a better one than it reads, is kept for that program (another program of the game,
+  or a copy updated into a new folder, shows its own) and shown on the card and in the ▾ version menu;
+  emptied, the one read comes back. A name or a version too long for its space slides back and forth
   while the card is hovered - anywhere on it, picture or box - and is cut with an ellipsis the rest of
-  the time; a name does the same on a hovered row of the list view
+  the time. A row of the list view shows the version right beside the name; the name and version take
+  the same width in every row, so the stars after them stand in one column, and a name too long for it
+  does the same on a hovered row
 - **Multiple exe-path versions per game** — a reinstall, an update, or a
   second copy kept side by side can all be tracked under the same library
   entry instead of forking into a duplicate. Add, switch between, or remove
@@ -206,8 +219,12 @@ Four groups. Each one lists what it covers; open it for the details.
     never beside them in the game's folder, in Windows' folder or in the Start Menu. Before, a file the
     archive named outside every save folder went to the save folder's parent: a `winmm.dll` beside the
     game's exe, a `www/js` plugin RPG Maker runs, an `.rpy` script Ren'Py loads;
-  - a registry key is written only if the game's card keeps its saves there, or the backup was made on
-    this PC.
+  - a registry key is written only if the game's card keeps its saves there, the backup was made on
+    this PC, or - from another PC or a friend - it is the kind of key detection finds for the game:
+    `HKCU\Software\<Vendor>[\<Product>]` named after it as this PC records it (title, exe, appid),
+    and, when the key already exists here, one detection on this PC finds for it too. A key restored that
+    way is listed for the game from then on. Never `Software\Microsoft`, `Classes`, `Policies`, Wine's or
+    Steam's own settings, nor another program's vendor key (Mozilla, Google, Valve...).
 
   What is left out is skipped file by file, so the saves still come back, and the restore says so,
   naming the files. The same rules apply when a merged card's folders are completed from cloud backups
@@ -275,10 +292,10 @@ Four groups. Each one lists what it covers; open it for the details.
 
 ### Library
 
-**In this group:** Card and list views · Paged lists · Smart tag merging · Web metadata search · More pictures · Languages · Per-game context menu · Programs, versions, splitting and merging · Play asks before the unusual
+**In this group:** Card and list views · Paged lists · Smart tag merging · Web metadata search · More pictures · Languages · Per-game context menu · Not installed games · Programs, versions, splitting and merging · Play asks before the unusual
 
 <details>
-<summary><strong>Show all 9 features</strong></summary>
+<summary><strong>Show all 10 features</strong></summary>
 
 - **Card and list views** with search (by title or developer), folder tree with
   colors, star ratings from reviews, and three-state filters (include /
@@ -296,7 +313,8 @@ Four groups. Each one lists what it covers; open it for the details.
   chip dialog lists every source (the one you confirmed included). Fields with a
   value start on "keep current" (an empty one on the fetched value); new tags,
   languages, covers, reviews and page links start selected, and each source's
-  header clears or restores its whole selection. Only what is selected is written
+  header clears or restores its whole selection. Only what is selected is written.
+  Where it looks and what it sends: [Web metadata search](#web-metadata-search)
 - **More pictures** — Steam, VNDB, itch.io, DLsite and forum threads (the
   pictures posted in the first message) also list screenshots.
   The chip dialog shows them beside the cover, selected like the rest (untick
@@ -321,7 +339,18 @@ Four groups. Each one lists what it covers; open it for the details.
   none shows an **Add language** chip that opens the same menu. Kept on Save only; the library's
   language filter lists what you add
 - **Per-game context menu** — backup, restore, sync, open save folder, edit,
-  web search, remove
+  web search, remove. Removing a game with backups asks whether to remove it
+  from the archive too (unticked by default): left unticked, its backups and
+  its cover stay and it moves to **Not installed**
+- **Not installed games** — the sidebar row under *All games* lists the games
+  whose saves are in the archive but that are no longer in the library, so a
+  game deleted from it can still be found by tag, engine, language or title.
+  Their cards look like the others (cover, title and version, playtime,
+  rating) and are not counted with the library. *Add to library* sits where
+  *Play* is; clicking the card opens Add/Edit (web search included) and Save
+  rewrites only that game's card, without installing it. The ⋯ menu also
+  deletes its archive — this computer's backups only, the cloud copies stay.
+  See [Not installed games](#not-installed-games)
 
 - **Programs, versions, splitting and merging** — a card keeps several programs of a game (asked about only
   when it matters, filed only by your answer), a version can be split into a card of its own, and two cards
@@ -377,6 +406,10 @@ Four groups. Each one lists what it covers; open it for the details.
   macOS Keychain, Linux Secret Service) with AES-256 encrypted fallback
 - **System tray** integration, minimize-to-tray, single-instance lock with
   second-launch focus, animated bootloader splash
+- **Updating while it runs**: starting a newer version while an older one is
+  running asks whether to close it and start in its place. On Windows the old
+  copy is closed for you (1.5.3 too); on Linux/macOS a 1.5.3 has to be quit
+  from its tray first, and the new one waits for it
 
 </details>
 
@@ -589,6 +622,7 @@ For contributors: where the code lives.
 savesync/
 ├── main.py                        # Entry point, single-instance lock, startup tracing
 ├── runtime_splash_hook.py         # Bootloader-time single-instance mutex
+├── instance_handoff.py            # A newer launch taking over from the running copy
 ├── savesync.spec                  # PyInstaller build (animated Tcl splash)
 ├── requirements.txt               # Pinned runtime dependencies
 ├── install_offline_deps.bat/.sh   # Install from a downloaded wheel cache
@@ -680,6 +714,7 @@ savesync/
 │   ├── registry_saves.py          # Registry save locations (Windows & Wine/Proton on Linux)
 │   ├── skip_dirs.py               # Shared skip-list of noise directories
 │   ├── backup.py                  # Versioned zip backups, retention, dedup
+│   ├── archive_games.py           # The game's card (game.json) beside its saves; the "Not installed" games
 │   ├── zip_guard.py               # Restore safety: zip bombs, program files, where files may land
 │   ├── pending_batch_jobs.py      # Persisted multi-operation batch queues
 │   ├── p2p/                       # Direct P2P save transfer (BitTorrent + DHT mailbox)
@@ -1012,6 +1047,208 @@ remembered for that game until its target changes; **Cancel** starts nothing. No
 genuine launch script or an unusual launcher works after one answer. A target you set or change in
 Add/Edit is yours and is never asked about. The answers stay on this PC: they are never exported,
 imported or synced, so a library file cannot arrive with its own approvals.
+
+</details>
+
+---
+
+## Not installed games
+
+Removing a game from the library never deleted its saves, and it no longer loses what the library knew about it
+either. Every backup folder keeps, beside the saves, the game's **card**: `game.json`, the same record the library
+holds for it — title, tags and genres, description, developer, playtime, rating, the program it ran from. The
+library's sidebar lists those games under **Not installed**, so a game deleted months ago can still be found by its
+tags.
+
+<details>
+<summary><strong>What the card is, and when it is written</strong></summary>
+
+- `backups/<game folder>/index.json` holds the backups, one row each; `game.json` beside it holds the card. Two
+  files with one link — the game's id and its folder: the rows never carry the card and the card never carries the
+  rows, so editing one game rewrites that game's file and no other.
+- It is brought up to date with every backup and every edit of the game, once after startup for every game in the
+  library, and one last time just before a game is removed from the library. It is written only when what it says
+  has changed, and it leaves out what changes on every sync (sync state, last synced / backed up, the cloud
+  bookkeeping): a card rewritten by each sync would ask for the next one.
+- `machines` records, per computer, whether the game is in that computer's library and which program it ran from.
+  Installed is a fact about one PC: removing a game here never says it is gone from the other one, and adding it
+  back uses the program **this** PC ran it from.
+- The card follows the saves when a renamed game's folder moves, and goes with the last of them.
+- Games removed before cards existed have none. They are listed from their newest backup — the name, and the
+  program when the backup recorded it — and can be filled in from Add/Edit.
+
+</details>
+
+<details>
+<summary><strong>The Not installed view</strong></summary>
+
+- One card per backup folder that no library game owns — by id, by folder or by title (the archive of a game added
+  back under a new id is that game's, adopted at its next launch).
+- Search, sort and the tag / engine / language filters work as usual, with the archived games' own chips. These
+  games are not counted with the library anywhere.
+- The version comes from the program's path or, for backups that never recorded one, from the save folders they
+  were taken from, which usually sit inside the release folder (`Title v1.05/Save`). A path written on another
+  system is read with that system's separators.
+- **Click** opens Add/Edit on the card, web search included. **Save** writes that game's card and nothing else: the
+  game is not installed, no saves move, no backup folder is renamed.
+- **Add to library** (where *Play* is) puts the game back under its own id — the id its backups are filed under, so
+  they are its backups again at once — with the program this PC ran it from, and links the save folders its newest
+  backup records. When that program is not there any more, Add/Edit opens to point it at the game's new place. At
+  the first launch SaveSync asks about the saves, as for any game whose saves are only in the archive.
+- **⋯ → Delete from archive** deletes that game's backups on this computer, its card and its pictures. Cloud copies
+  are kept: the two sides are never deleted together, and each deleted backup is tombstoned so a sync does not
+  bring it back.
+
+</details>
+
+<details>
+<summary><strong>Removing a game from the library</strong></summary>
+
+A game with backups gets a check box in the confirmation — **Also remove it from the archive (N backups on this
+computer)** — unticked by default:
+
+- **Unticked**: the game leaves the library and moves to *Not installed*, cover included.
+- **Ticked**: its backups on this computer, its card and its pictures go too, and it is listed nowhere — the way to
+  keep an old archive from standing beside the same game added again.
+
+</details>
+
+The view reads this computer's archive; a game whose backups exist only on the cloud is found from the **Backups**
+page.
+
+---
+
+## Web metadata search
+
+The search in Add/Edit (and **Web search** on a card's menu) fills a game's details from the web: name,
+description, cover and screenshots, developer, release date, tags and genres, languages, reviews and store links.
+There is nothing to set up — no account, no API key — and it **writes nothing by itself**: what it finds is shown
+first, and only what you keep is saved.
+
+<details>
+<summary><strong>Where it looks: three steps</strong></summary>
+
+1. **Official APIs**, no key needed:
+   - **Steam** — store search, the app's details and its reviews (the Japanese store too, for a name in kana or
+     kanji). A Steam app id the card already has goes straight to that app.
+   - **PCGamingWiki** — the MediaWiki API, read from the page's infobox.
+   - **VNDB** — its public API: titles, cover, screenshots, every tag, languages, score and store link.
+2. **Known sites**, read from their pages, all of them tried:
+   - **itch.io**; **DLsite** — an RJ/RE/VJ product code in the name or in the folder goes straight to the product
+     page, and user reviews come from DLsite's review API; **MobyGames**; **Wikipedia** (articles about a film, a
+     band, a TV series… are rejected).
+3. **The rest of the web** — a search-engine query (Brave, Bing, public SearXNG instances, DuckDuckGo, in that
+   order); each result page is read for the structured data it publishes (OpenGraph, JSON-LD), and forum threads
+   for their overview, developer, date, tag lists (spoiler-wrapped ones included), languages, store link and
+   screenshots.
+
+Step 2 and step 3 are reached only when you say yes after the previous one found nothing; **No** in the result
+picker moves on to the next step, closing it stops the search. A **pasted link** is read directly (Steam and VNDB
+links through their APIs).
+
+</details>
+
+<details>
+<summary><strong>What is searched for, and how a result is matched</strong></summary>
+
+- The query is the **Name** field, cleaned of what a release adds to a title: brackets, version, product codes,
+  ENG / MTL / uncensored / repack markers, trailing store labels. A generic name (`Game`, `nw`…) is replaced by the
+  install folder's name; an RJ/VJ code comes from the name or the folder. Steam also tries the name split at its
+  capitals and shorter runs of its words.
+- A result has to contain every word of the title (each missing word costs heavily), and a title in a non-Latin
+  script counts only as an exact match. Each step has its own minimum score — strictest for the APIs, loosest for
+  the open web — and at most three results per source are kept.
+- The picker previews only the candidates that would change something on the card.
+
+</details>
+
+<details>
+<summary><strong>The chip dialog: choosing what is applied</strong></summary>
+
+- It lists the source you confirmed and the other sources found in the same step.
+- **Name, description, developer, year** start on *Keep current* when the card has a value, otherwise on the
+  fetched one.
+- **Covers, screenshots, tags, languages, reviews** start ticked; what the card already has is not offered again.
+  Each source's header clears or restores its whole selection.
+- Tags are matched without regard to case or separators (`2D Game` = `2d-game`) and take the spelling the library
+  already uses; languages become English names, English first, and are only ever added.
+- Nothing is written until **Apply**, and nothing is stored until **Save**.
+
+</details>
+
+<details>
+<summary><strong>Pictures</strong></summary>
+
+- The ticked pictures download in the background, three at a time (at most 16 MB and 90 s each, up to 16
+  screenshots per source), while the dialog stays usable; what is still coming at **Save** goes on into the saved
+  game.
+- Each is stored as a JPEG (long edge up to 1280 px) in `icons/<game folder>/` under SaveSync's data folder;
+  tiny files (error pages, pixels) and identical copies are skipped.
+
+</details>
+
+<details>
+<summary><strong>On the network: what is sent, and how often</strong></summary>
+
+- **What leaves this PC** is the cleaned title and its variants — plus a product code, and the folder's name when
+  the title is generic. No account, no cookies, no login; age gates are not handled (DLsite is simply asked for its
+  English page). Every result page and picture is fetched, so those sites see the request; SearXNG queries go to
+  public instances.
+- **Identification**: the APIs are told it is SaveSync; web pages and pictures are requested with a common browser
+  User-Agent.
+- **Pacing**: search engines are spaced out (3 s between requests to Brave and DuckDuckGo, 2 s for Bing and SearXNG).
+  An engine that blocks sits out 5 minutes, three blocks in a row an hour; a failing SearXNG instance, 30 minutes.
+  When every engine is cooling down the search says so and how long to wait. The sites queried directly (Steam,
+  VNDB, DLsite, itch.io…) are not paced: a lookup there is a handful of requests, made once.
+- **Nothing is cached on disk** but the pictures you keep: engine state and downloaded previews live in memory for
+  the session.
+- **Anti-bot checks** (Cloudflare's *Just a moment...*, DDoS-Guard): a page behind one is skipped, as before, and
+  **Verify manually (30)** appears beside the error — in the link dialog, under the card's search status ("*site* is
+  behind an anti-bot check"), at the end of a batch search ("N titles met an anti-bot check"). Let the countdown
+  run out and nothing changes. Pressed, that page — those titles, for a batch — is read again through the browser,
+  with your default browser when SaveSync can drive it, else the first one installed that it can —
+  Chromium-based: Brave, Chrome (Beta, Dev, Canary), Edge, Vivaldi, Opera / Opera GX, Chromium and
+  ungoogled-chromium, Thorium, Yandex, Cent; Firefox-based: Firefox, LibreWolf, Waterfox, Floorp, Zen. On Windows
+  the browsers registered with the system are found wherever they were installed. Not Tor Browser or Mullvad
+  Browser: built to resist fingerprinting, they are the ones the checks turn away.
+  1. the browser opens as it is — no control port, so to the site it is an ordinary browser (a browser being driven
+     says so, `navigator.webdriver`, and the checks look at that) — in a window of its own, on SaveSync's own
+     profile, never yours. It opens on a SaveSync page that says what to do and takes you to the site (a button, or
+     by itself after 10 s): pass the check; sign in to your account if you want what only members see (spoilers,
+     gated links — the sign-in stays in that profile, on this PC only); then **close the window**;
+  2. the moment it closes, SaveSync opens that profile again, unseen — Chromium hidden (not headless: a headless
+     browser names itself in its user agent, and the clearance is bound to the one that passed), Firefox headless —
+     with a control port on 127.0.0.1 (DevTools, WebDriver BiDi for Firefox), and reads the page with the clearance
+     (and sign-in) the profile holds. Later walls of the same site go straight to this step, with no window.
+
+  The instructions cannot sit on the site's own page — that takes an extension or a control port in the window you
+  pass the check in — and step 2 cannot be left out, for the same reason. A page still behind its check is
+  skipped; closing the dialog stops the check and closes the window. What a forum shows signed-out visitors instead
+  of member-only content ("You don't have permission to view the spoiler content", "Log in or register to see
+  links") never ends up in a description or a field. The profile lives in `%LOCALAPPDATA%\SaveSync\browser_check`
+  (`~/.cache/SaveSync/browser_check` on Linux), outside the data folder: never exported or synced; deleting it
+  resets it (and signs you out). Never for a run resumed at launch, never for local-network addresses.
+
+</details>
+
+<details>
+<summary><strong>Searching many games at once</strong></summary>
+
+After a folder scan, **Then search the web for each title** (confirmed with a warning) runs all three steps for each
+new game with no questions and takes the first result. It only fills what is empty — description, developer, store
+link, year; tags only when the game has none (the first six), languages only when it lists none; a cover only when
+the game has no picture — and updates the reviews of each source without touching yours. Progress is saved: an
+interrupted run resumes at the next launch, and Cancel stops after the title in progress.
+
+</details>
+
+<details>
+<summary><strong>When nothing comes back</strong></summary>
+
+A source that fails or is unreachable simply adds nothing (the log says why). On screen: *No game info found* —
+with the offer to try the next step —, the rate-limit notice above, *This result adds nothing new* when everything
+it found is already on the card; for a pasted link, whether the site blocked the request (with its HTTP code), could
+not be reached or had no game data; for pictures, how many of them could not be added.
 
 </details>
 
@@ -2909,6 +3146,14 @@ local snapshot; at most five are kept. Restoring or importing first snapshots
 the current state (`pre_restore` / `pre_import`) so you can undo. What belongs to this PC alone is never
 taken from a pack or a snapshot - among it, the launch targets you allowed
 (see [What Play asks about](#programs-versions-and-merging)).
+
+A pack's outer encryption uses a key every installation shares, so anyone can make one: what a pack could use
+against you never travels with it, in either direction (export, import, the copy on the provider). That is the sync
+providers and their logins, every P2P network and privacy setting (received-files folder, port, UPnP, TLS, proxy,
+Tor, the friend list's lock and media) and the update notice. Credentials come back only from a pack this same
+installation exported (connecting those providers again); an older pack's credentials are refused - connect the
+provider again. The import preview lists the names of the settings that would change. Paths on another computer
+(`\\server\share`) are left out of imported games without being touched.
 
 ### Data-integrity checks
 

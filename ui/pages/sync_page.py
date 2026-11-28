@@ -801,9 +801,9 @@ class SyncPage(PageScrollMixin, QWidget, ThemedMixin):
     @staticmethod
     def _detect_rclone_remotes() -> list[str]:
         """List configured rclone remotes, or empty list if rclone not available."""
-        import shutil
         import subprocess
-        rclone = shutil.which("rclone")
+        from core import which_trusted
+        rclone = which_trusted("rclone")       # (never the current folder)
         if not rclone:
             return []
         try:
@@ -1548,7 +1548,10 @@ class SyncPage(PageScrollMixin, QWidget, ThemedMixin):
             from google.oauth2.credentials import Credentials as OAuthCredentials
             from google.auth.transport.requests import Request
             if token_path.exists():
-                existing_creds = OAuthCredentials.from_authorized_user_file(str(token_path), scopes)
+                import json as _json
+                from sync.base import read_secret_text      # (kept encrypted: see write_secret_text)
+                existing_creds = OAuthCredentials.from_authorized_user_info(
+                    _json.loads(read_secret_text(token_path)), scopes)
                 if existing_creds and existing_creds.valid:
                     creds["_google_creds"] = existing_creds
                     return True

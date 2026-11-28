@@ -117,6 +117,7 @@ UPDATER_STEMS = expand_stems({
 # Crash reporters. Shipped by the engine, run alongside the game, never it.
 CRASH_HANDLER_STEMS = expand_stems({
     "crash handler", "crash reporter", "crashpad handler",
+    "crash helper",     # (a browser's: started with it, alive as long as it is)
     "unity crash handler", "unitycrashhandler32", "unitycrashhandler64",
     "bugsplat", "sentry",
 })
@@ -156,8 +157,15 @@ RUNTIME_STEMS = expand_stems({
 # Helper tools shipped inside a game folder that a scan kept proposing as
 # the game itself. Distinctive names — nothing else is plausibly called
 # this, so they are safe anywhere a stem is tested.
+#
+# "GamePro" is deliberately NOT here, although it sits beside MTool's
+# "Start With Tool" files: it is the WOLF RPG Editor 3 Pro runtime (PE
+# OriginalFilename "Game.exe") and the only game executable a Pro title
+# ships. Listed here it made every such game invisible — the process monitor
+# dropped it before matching (even one already in the library) and the
+# folder scan picked Config.exe instead. It lives in ENGINE_PLAYER_STEMS.
 HELPER_TOOL_STEMS = expand_stems({
-    "gamepro", "start with tool",
+    "start with tool",
     "remove tool files from game", "use me to open the tool",  # i18n-ignore (file-name stems, data)
 })
 
@@ -215,12 +223,36 @@ ENGINE_PLAYER_STEMS = expand_stems({
     "bakin player", "mtool bakin player wrapper",
     # RPG Maker 2000 / 2003 runtime, and its open-source player.
     "rpg rt", "easyrpg player",
+    # WOLF RPG Editor 3 Pro runtime: a protected title ships it in place of
+    # Game.exe (PE OriginalFilename is still "Game.exe").
+    "game pro",
+    # MTool's own WOLF runtime: when MTool has to pin the runtime version
+    # (packed Data.wolf, "wolfVersionFixTo") it drops MTool_Game.exe beside the
+    # game's exe and starts THAT one, through a link in
+    # C:\Users\Public\MTool_Game_Tmp that Windows resolves back to the game's
+    # folder. The process is the game; its name said "MTool Game".
+    # See TOOL_RUNTIME_STEMS for why the scan prefers it.
+    "mtool game",
     # Kirikiri / KAG (Kirikiri 2 "TVP", Kirikiri Z).
     "tvpwin32", "tvpwin64", "krkr", "krkrz", "kirikiri",
     # Siglus / RealLive (VisualArt's) engines; the Steam releases ship the Siglus player as "SiglusEngine_Steam.exe".
     "siglusengine", "siglusengine steam", "reallive",
     # Electron wrapper (the NW.js one, "nw"/"nwjs", is listed below).
     "electron",
+})
+
+# A runtime a tool puts IN PLACE of the game's own, beside it (MTool_Game.exe
+# next to Game.exe / GamePro.exe). Once MTool has pinned the runtime version
+# it has changed the game to match, and the original exe no longer starts it:
+# the tool's runtime is the one that works. They are engine players above, so
+# the process monitor sees them and the title comes from the folder, and NOT
+# a "never a game" family. Used only by core.exe_scan, to pick them ahead of
+# every other candidate; the original stays among the alternatives, and if it
+# is ever run the monitor offers it as another version of the same game.
+# (To get MTool's window too, the user registers StartWithTool.bat, which
+# starts this same runtime.)
+TOOL_RUNTIME_STEMS = expand_stems({
+    "mtool game",
 })
 
 # Real game executables whose NAME says nothing: shipped under a generic

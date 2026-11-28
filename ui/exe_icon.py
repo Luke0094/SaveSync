@@ -87,6 +87,11 @@ def exe_icon_pixmap(exe_path: str, size: int, dpr: float = 1.0) -> "QPixmap | No
 
     pixmap = None
     try:
+        from core.launch_trust import is_unc_path
+        if is_unc_path(exe_path):
+            # A program on another computer: looking at it signs in to that computer with the user's credentials,
+            # and this runs for every card on screen - no icon is worth that (a mapped drive letter is not this).
+            return None
         if not os.path.isfile(exe_path):
             # Only briefly remembered: a drive that is not mounted yet may be
             # there next time.

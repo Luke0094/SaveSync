@@ -12,7 +12,7 @@ cd /d "%~dp0"
 where py >nul 2>nul
 if %errorlevel%==0 (set PY=py -3) else (set PY=python)
 
-%PY% -m pip download -r requirements.txt -d offline_deps
+%PY% -m pip download -r requirements.txt -c constraints.txt -d offline_deps
 set EXITCODE=%errorlevel%
 
 REM langdetect has no wheel on PyPI, only a source dist -- pip download
@@ -24,7 +24,7 @@ REM target machine then just installs a wheel, no build step, no setuptools
 REM needed. Same fix tests\download_offline_deps.bat already uses.
 if not %EXITCODE%==0 goto skipwheel
 del /q offline_deps\langdetect-*.tar.gz >nul 2>nul
-%PY% -m pip wheel langdetect --no-deps -w offline_deps
+%PY% -m pip wheel langdetect -c constraints.txt --no-deps -w offline_deps
 set EXITCODE=%errorlevel%
 :skipwheel
 

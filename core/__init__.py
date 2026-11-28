@@ -70,6 +70,41 @@ def restrict_to_owner(path) -> None:
             "Could not restrict %s to its owner: %s", path, exc)
 
 
+def windows_system_exe(name: str) -> str:
+    """A Windows tool ("icacls.exe", "regedit.exe") by its full path in the Windows folder - System32 first, then the
+    Windows folder itself. Started by its bare name, CreateProcess looks in the program's own folder and the current
+    one BEFORE the Windows folder, so a file of that name beside SaveSync (a Downloads folder) would run instead.
+    The bare name when neither copy is there (nothing better to offer)."""
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    for folder in (os.path.join(root, "System32"), root):
+        candidate = os.path.join(folder, name)
+        if os.path.isfile(candidate):
+            return candidate
+    return name
+
+
+def which_trusted(name: str):
+    """shutil.which without the current folder: on Windows it searches the current folder before PATH, so a program
+    of that name dropped where SaveSync was started from would be found first. Elsewhere the same as shutil.which."""
+    import shutil
+    import sys
+    if sys.platform != "win32":
+        return shutil.which(name)
+    # (searched by hand: shutil.which on Windows may put the current folder back in front even of an explicit path)
+    cwd = os.path.normcase(os.path.abspath(os.getcwd()))
+    exts = [""] if os.path.splitext(name)[1] else \
+        [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        d = d.strip().strip('"')
+        if not d or d == "." or os.path.normcase(os.path.abspath(d)) == cwd:
+            continue
+        for ext in exts:
+            candidate = os.path.join(d, name + ext)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
 def atomic_replace(src: Path, dst: Path, retries: int = 3, delay: float = 0.1) -> None:
     """Replace *dst* with *src* atomically, retrying on Windows lock errors.
 

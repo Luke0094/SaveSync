@@ -49,9 +49,36 @@ NEVER_RESTORED_EXTENSIONS = frozenset({
     ".lnk", ".url", ".website", ".scf", ".library-ms", ".searchconnector-ms",
     ".search-ms", ".settingcontent-ms", ".appref-ms", ".application",
     ".desktop", ".reg", ".inf", ".chm", ".msc",
-    # documents that carry macros
+    # documents that carry macros - the older formats too (macros live in .xls / .doc as much as in .xlsm, and a
+    # .xlsb dropped in Excel's startup folder opens with every Excel)
     ".docm", ".dotm", ".xlsm", ".xltm", ".xlam", ".pptm", ".potm", ".ppam",
+    ".xls", ".xlsb", ".xla", ".xlt", ".doc", ".dot", ".ppt", ".pot", ".pps", ".wll",
+    # Kirikiri's scripts (TJS) and scenarios (KAG, which can run TJS): its saves are .ksd / .kdt
+    ".tjs", ".ks",
 })
+
+# Engine files that are code under a data-looking name - refused by NAME, because their extension is also a save's
+# (RPG Maker XP/VX/VX Ace keep their saves as SaveNN.rxdata / .rvdata / .rvdata2 too). Never a save, and none is in
+# any backup SaveSync makes (measured over a real archive: 827 backups, 7310 files, not one).
+_ENGINE_CODE_NAMES = frozenset({
+    "scripts.rxdata", "scripts.rvdata", "scripts.rvdata2",   # RPG Maker XP / VX / VX Ace: the game's Ruby code
+    "game.ini",                                              # RPG Maker / WOLF: says which DLL the game loads
+})
+# RPG Maker MV / MZ's database: data/*.json files whose event commands run script code. A folder called "data" is
+# not refused as such - a game may keep its saves under one ("…/data/www/save/file1.rpgsave") - only these names in it.
+_RPGMAKER_DATABASE_RE = None
+
+
+def _is_rpgmaker_database(parts: list) -> bool:
+    global _RPGMAKER_DATABASE_RE
+    if len(parts) < 2 or parts[-2].lower() != "data":
+        return False
+    if _RPGMAKER_DATABASE_RE is None:
+        import re as _re
+        _RPGMAKER_DATABASE_RE = _re.compile(
+            r"^(actors|animations|armors|classes|commonevents|enemies|items|mapinfos|map\d{3}|skills|states"
+            r"|system|tilesets|troops|weapons)\.json$", _re.IGNORECASE)
+    return bool(_RPGMAKER_DATABASE_RE.match(parts[-1]))
 
 # Names Windows maps to devices, whatever extension follows ("nul.sav").
 _DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul", "conin$", "conout$"}
@@ -97,6 +124,8 @@ def member_refusal(arc_name: str) -> str:
     suffix = suffix_of(parts[-1])
     if suffix in NEVER_RESTORED_EXTENSIONS:
         return f"a program file ({suffix}), not a save"  # i18n-ignore (log text)
+    if parts[-1].rstrip(" .").lower() in _ENGINE_CODE_NAMES or _is_rpgmaker_database(parts):
+        return "the game engine's own code or configuration, not a save"  # i18n-ignore (log text)
     if [p.lower() for p in parts[-2:]] == ["tokens", "security_keys.txt"]:
         # Ren'Py's list of the save signers it trusts: a key added there makes
         # a save made by anyone load without Ren'Py's own warning about it.
@@ -125,7 +154,74 @@ def forbidden_destination(dest) -> bool:
         r = os.path.normcase(os.path.abspath(r))
         if d == r or d.startswith(r.rstrip("\\/") + os.sep):
             return True
+    return _sensitive_in_profile(dest)
+
+
+# Places in a user's own folder where a written file does something on its own - runs at sign-in, is loaded as
+# configuration a program executes, or holds keys - and where no game keeps its saves. Matched as a run of folder
+# names anywhere below the user's folder (so a Documents moved into OneDrive is covered too), case-insensitively.
+# Never a whole tree a game uses: ~/.config/<game>, ~/.local/share/<game>, ~/Library/Application Support,
+# ~/Library/Preferences (Unity's PlayerPrefs on macOS) and AppData stay restorable.
+_SENSITIVE_RUNS = (
+    (".ssh",), (".gnupg",), (".aws",), (".azure",), (".kube",), (".docker",),
+    (".config", "autostart"), (".config", "systemd"), (".config", "environment.d"), (".config", "git"),
+    (".config", "fish"), (".local", "bin"), (".local", "share", "applications"),
+    ("library", "launchagents"), ("library", "launchdaemons"),
+    ("xlstart",), ("microsoft", "word", "startup"), ("microsoft", "templates"), ("microsoft", "addins"),
+    ("microsoft", "windowsapps"), ("windowspowershell",), ("documents", "powershell"),
+    # VS Code's settings and tasks, where it keeps them - not any folder pair called Code/User
+    ("appdata", "roaming", "code", "user"), (".config", "code", "user"), ("library", "application support", "code", "user"),
+)
+
+
+def _home_dirs() -> list:
+    out = []
+    for v in (os.path.expanduser("~"), os.environ.get("USERPROFILE"), os.environ.get("HOME")):
+        if v:
+            h = os.path.normcase(os.path.abspath(v))
+            if h not in out:
+                out.append(h)
+    return out
+
+
+def _sensitive_in_profile(dest) -> bool:
+    """*dest* (a file a restore would write) is directly in a user's own folder (".gitconfig", ".bashrc",
+    ".profile": read and acted on by the shell and by other programs - no game keeps a save loose there), or
+    inside one of the _SENSITIVE_RUNS below it."""
+    try:
+        d = os.path.normcase(os.path.abspath(str(dest)))
+    except (OSError, ValueError, TypeError):
+        return True
+    for home in _home_dirs():
+        prefix = home.rstrip("\\/") + os.sep
+        if not d.startswith(prefix):
+            continue
+        rel = [p.lower() for p in d[len(prefix):].replace("\\", "/").split("/") if p]
+        if len(rel) <= 1:
+            return True                     # a file directly in the user's folder
+        folders = rel[:-1]
+        for run in _SENSITIVE_RUNS:
+            n = len(run)
+            if any(tuple(folders[i:i + n]) == run for i in range(len(folders) - n + 1)):
+                return True
     return False
+
+
+def save_root_refused(path) -> bool:
+    """*path* can never be a folder a restore lands in, nor a save path kept for a game: a drive's root, a user's own
+    folder itself (everything of theirs is below it) or the folder that holds the users, or a place
+    forbidden_destination refuses. A backup made elsewhere says where its saves go, and one that said "C:\\" or
+    "C:\\Users\\<you>" would have let its files go anywhere below."""
+    try:
+        p = os.path.normcase(os.path.abspath(str(path)))
+    except (OSError, ValueError, TypeError):
+        return True
+    if os.path.dirname(p.rstrip("\\/")) in ("", p.rstrip("\\/")) or p.rstrip("\\/").endswith(":"):
+        return True                         # a drive / filesystem root
+    for home in _home_dirs():
+        if p.rstrip("\\/") in (home.rstrip("\\/"), os.path.dirname(home.rstrip("\\/"))):
+            return True                     # the user's folder itself, or Users / home
+    return forbidden_destination(os.path.join(p, "_"))     # (as the folder a file would be written into)
 
 # The largest backup Settings allows (4096 MB), with room for the registry
 # exports a backup carries beside the files.

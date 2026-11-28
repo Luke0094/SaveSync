@@ -55,13 +55,18 @@ class UnknownGamesBanner(QFrame, ThemedMixin):
         self._icon.setObjectName("active_game_icon")
 
         col = QVBoxLayout()
-        col.setSpacing(2)
+        col.setSpacing(1)
         self._name = ElidedLabel("", own_tooltip=False)   # the tip is the exe path
         self._name.setObjectName("active_game_name")
-        self._sub = QLabel(t("overlay.save_detected"))
+        # The overlay's own second line ("New game process detected · folder: …"), then the program's whole path,
+        # cut in the middle when it does not fit (the drive and the exe stay) - the full one on hover.
+        self._sub = ElidedLabel(t("overlay.save_detected"), own_tooltip=False)
         self._sub.setObjectName("active_game_sub")
+        self._path = ElidedLabel("")
+        self._path.setObjectName("active_game_sub")
         col.addWidget(self._name)
         col.addWidget(self._sub)
+        col.addWidget(self._path)
 
         self._counter = QLabel("")
         self._counter.setObjectName("active_game_sub")
@@ -141,9 +146,16 @@ class UnknownGamesBanner(QFrame, ThemedMixin):
         if not n:
             return
         entry = self._entries[self._index]
+        exe = entry.get("exe", "")
+        # The same words as the overlay's notification: the name, then "folder: …" on the line under it.
         ref = unknown_history.folder_reference(entry)
-        self._name.setFullText((entry.get("name") or "?") + (f"  ({ref})" if ref else ""))
-        self._name.setToolTip(entry.get("exe", ""))
+        self._name.setFullText(entry.get("name") or "?")
+        self._name.setToolTip(exe)
+        self._sub.setFullText(t("overlay.save_detected") + (
+            f" · {t('unknown_history.folder_ref', folder=ref)}" if ref else ""))
+        self._sub.setToolTip(exe)
+        self._path.setFullText(exe)
+        self._path.setVisible(bool(exe))
         # The program's own icon; the controller when it has none to show.
         # Set on every render, so stepping to the next entry never leaves the
         # previous program's icon behind.
@@ -181,12 +193,15 @@ class UnknownGamesBanner(QFrame, ThemedMixin):
             self.dismiss_requested.emit(exe)
 
     def update_locale(self):
-        self._sub.setText(t("overlay.save_detected"))
         self._add_btn.setText(t("overlay.add_to_library"))
         self._never_btn.setText(t("overlay.dont_show_again"))
         self._trash_btn.setToolTip(t("unknown_history.trash_tooltip"))
         self._prev.setToolTip(t("add_game.candidate_prev"))
         self._next.setToolTip(t("add_game.candidate_next"))
+        if self._entries:
+            self._render()                       # (the "folder: …" line is in the new language too)
+        else:
+            self._sub.setFullText(t("overlay.save_detected"))
 
     def refresh_styles(self):
         super().refresh_styles()

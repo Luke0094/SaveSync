@@ -68,6 +68,23 @@ if {$_sentinel ne ""} {
         }
     }
 
+    # Running - but another version (or one from before .savesync.version: 1.5.3 and earlier) is left to Python,
+    # which asks whether to close it when this one is newer (instance_handoff.py). The sentinel is that copy's and
+    # is left as it is.
+    set _left_to_python 0
+    if {$_already_running} {
+        set _running_version ""
+        catch {
+            set _vfh [open [file join [file dirname $_sentinel] ".savesync.version"] r]
+            set _running_version [string trim [read $_vfh]]
+            close $_vfh
+        }
+        if {$_running_version ne "@APP_VERSION@"} {
+            set _already_running 0
+            set _left_to_python 1
+        }
+    }
+
     if {$_already_running} {
         package require Tk
         wm withdraw .
@@ -105,15 +122,17 @@ if {$_sentinel ne ""} {
 
     # Crea il file sentinella e mantiene l'handle aperto per tutta la vita del processo.
     # Impedisce la cancellazione o la sovrascrittura da parte di processi paralleli.
-    catch {
-        file mkdir [file dirname $_sentinel]
-        set ::_savesync_sentinel_fh [open $_sentinel w]
-        puts $::_savesync_sentinel_fh [pid]
-        flush $::_savesync_sentinel_fh
-        # NOTA: Non chiudere l'handle, deve rimanere allocato fino alla chiusura dell'app
+    if {!$_left_to_python} {
+        catch {
+            file mkdir [file dirname $_sentinel]
+            set ::_savesync_sentinel_fh [open $_sentinel w]
+            puts $::_savesync_sentinel_fh [pid]
+            flush $::_savesync_sentinel_fh
+            # NOTA: Non chiudere l'handle, deve rimanere allocato fino alla chiusura dell'app
+        }
     }
 }
-"""
+""".replace("@APP_VERSION@", APP_VERSION)     # (not format(): the script is full of braces)
 
 _datas = [
     (str(ROOT / 'i18n' / 'locales'), 'i18n/locales'),

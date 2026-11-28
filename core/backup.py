@@ -46,6 +46,27 @@ _BACKUP_SKIP_EXTENSIONS = frozenset(SKIP_EXTENSIONS) | frozenset({
 _BACKUP_SKIP_FILENAME_STEMS = SKIP_FILENAME_STEMS
 
 
+_BACKUP_ID_RE = None
+
+
+def is_safe_backup_id(backup_id) -> bool:
+    """A backup id that can be used as a file name: letters, digits, "_", "-" and ".", no ".." - nothing that is a
+    folder separator, a drive or a way out.
+
+    Ids come from other machines too (a provider's index, a friend's offer), and every one becomes a path:
+    ``{backup_id}.zip`` in the archive, on the provider, and ``restored_{backup_id}`` for a restore with nowhere
+    else to go. An id with "../" in it wrote, deleted or restored outside the archive. Every id SaveSync makes
+    itself (``<game id>_<date>_<time>[_n]``) matches."""
+    global _BACKUP_ID_RE
+    if _BACKUP_ID_RE is None:
+        import re as _re
+        _BACKUP_ID_RE = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,159}$")
+    if not (isinstance(backup_id, str) and _BACKUP_ID_RE.match(backup_id) and ".." not in backup_id):
+        return False
+    from core.zip_guard import _DEVICE_NAMES
+    return backup_id.split(".", 1)[0].lower() not in _DEVICE_NAMES      # ("NUL.zip" is a device on Windows)
+
+
 def _is_skip_file(f: Path) -> bool:
     """True if *f* must never be treated as save/backup content — either
     its extension is in _BACKUP_SKIP_EXTENSIONS or its filename stem
@@ -120,7 +141,62 @@ def scan_relevant_save_mtimes(
     return True, count, max_mtime
 
 
-def relevant_save_files(root, chain: str = ""):
+def save_folder_totals(root, game_id: str = "", excluded=None, skip_under=(), cancel=None,
+                       max_files: int = 0, time_limit: float = 0.0) -> tuple[int, int, bool]:
+    """``(files, bytes, cut_short)`` of what a backup of the save folder *root* would hold.
+
+    The files relevant_save_files keeps (no asset or cache folder, no engine data - Ren'Py's own
+    ``sync`` mirror, Unity's files -, no file of a type never backed up; the save chains declared
+    for *game_id* spared, as the backup spares them), less:
+      • the files the user unticked - *excluded*, names relative to *root*; with *game_id* the ones
+        on the game's record are added (the file lists write an untick there at once);
+      • any under *skip_under*: save folders of their own inside this one, counted on their own row.
+    What the Add/Edit rows and the file lists show, so the count and the size on screen are the
+    archive's. *cancel* (a threading.Event), *max_files* and *time_limit* (seconds) stop the walk
+    early - then *cut_short* is True and the totals are what was counted so far."""
+    import time as _time
+    rels = {str(r).replace("\\", "/").casefold() for r in (excluded or ()) if r}
+    if game_id:
+        rels |= BackupManager._excluded_files_for(game_id).get(str(root).casefold(), set())
+    keep = _declared_chain_dirs(game_id) if game_id else frozenset()
+    skip_res = []
+    for sp in skip_under or ():
+        try:
+            skip_res.append(Path(sp).resolve())
+        except (OSError, ValueError):
+            pass
+    base = Path(root)
+    start = _time.monotonic()
+    files = size = 0
+    for f in relevant_save_files(base, keep=keep):
+        if cancel is not None and cancel.is_set():
+            return files, size, True
+        if rels:
+            try:
+                if str(f.relative_to(base)).replace("\\", "/").casefold() in rels:
+                    continue
+            except ValueError:
+                pass
+        if skip_res:
+            try:
+                fr = f.resolve()
+                if any(_is_relative_to(fr, s) for s in skip_res):
+                    continue
+            except (OSError, ValueError):
+                pass
+        try:
+            size += f.stat().st_size
+        except OSError:
+            continue
+        files += 1
+        if max_files and files >= max_files:
+            return files, size, True
+        if time_limit and files % 200 == 0 and _time.monotonic() - start > time_limit:
+            return files, size, True
+    return files, size, False
+
+
+def relevant_save_files(root, chain: str = "", keep: frozenset | None = None):
     """The files under *root* that a backup of it would actually contain.
 
     The same two rules the backup content-walk applies, in one callable, so
@@ -134,10 +210,12 @@ def relevant_save_files(root, chain: str = ""):
     chain as ordinary as ``data/www/save`` crosses a directory that otherwise
     reads as game assets, and the user pointing at it wins over the general
     rule. Leaving it out here would exclude exactly the files the archive kept.
+    *keep*, when given, is that set already made (a game's every chain: _declared_chain_dirs).
     """
-    keep = frozenset(part.strip().lower()
-                     for part in (chain or "").replace("\\", "/").split("/")
-                     if part.strip())
+    if keep is None:
+        keep = frozenset(part.strip().lower()
+                         for part in (chain or "").replace("\\", "/").split("/")
+                         if part.strip())
     try:
         base = Path(root)
         if base.is_file():
@@ -183,6 +261,29 @@ def _is_in_skipped_subdir(f: Path, root: Path, keep: frozenset = frozenset()) ->
     # By place, not by name - a "sync" or "Analytics" folder in any other game's saves is data.
     from core.skip_dirs import engine_data_between
     return engine_data_between(root, rel_parts)
+
+
+def _registry_terms(lib_entry) -> list[str]:
+    """The names a registry key may be matched against for a game (registry_saves.key_named_for_game): this PC's own
+    record of it - its title, its exe's name (its folder's, for a generic or very short one), its appid. Nothing a
+    backup says: the backup names the key, and cannot also vouch for it."""
+    import re as _re
+    from pathlib import PurePosixPath, PureWindowsPath
+    from core.constants import match_slug
+    from core.save_detector import GENERIC_EXE_STEMS
+    terms = [lib_entry.name] if getattr(lib_entry, "name", "") else []
+    exe = getattr(lib_entry, "exe_path", "") or ""
+    if exe and "://" not in exe:
+        p = PureWindowsPath(exe) if ("\\" in exe or ":" in exe) else PurePosixPath(exe)
+        stem = p.stem
+        if stem and stem.lower() not in GENERIC_EXE_STEMS and len(match_slug(stem.lower())) > 3:
+            terms.append(stem)
+        elif p.parent.name and p.parent.name.lower() not in GENERIC_EXE_STEMS:
+            terms.append(p.parent.name)
+    appid = str(getattr(lib_entry, "appid", "") or "")
+    if appid:
+        terms.append(_re.sub(r"^.*/", "", _re.sub(r"^.*?://", "", appid)))
+    return terms
 
 
 def _registry_key_norm(path_str: str) -> str:
@@ -1110,6 +1211,9 @@ class BackupManager(QObject):
         disk, and the download is not left behind to be deleted afterwards. If
         the import fails, it is put back where it was.
         """
+        if not is_safe_backup_id(entry.backup_id):
+            logger.warning(f"Imported backup refused: its id is not a safe file name ({entry.backup_id!r})")
+            return False
         # Derive folder name: prefer current library entry's computed_folder_name
         # so that backups from another machine (with stale save_paths) are still
         # stored under the correct local game folder.
@@ -1270,6 +1374,82 @@ class BackupManager(QObject):
                             meta[self.INDEX_PUBLISH_KEY] = True
                             b.cloud_metadata = meta
         self._write_folder_index(folder, game_id)
+        self._refresh_game_card(folder, game_id)
+
+    def _refresh_game_card(self, folder: str, game_id: str) -> None:
+        """Keep the game's card (core.archive_games) beside its saves current: every write of a library game's
+        index brings it up to date, so it is there - and says what the library said - whenever the game later
+        leaves the library. Written only when it changed; an archive no library game owns is left alone (its
+        card is edited from the Library's "Not installed" view)."""
+        if not folder or not game_id or not self._game_index_path(folder).exists():
+            return
+        try:
+            from core.library import get_library
+            entry = get_library().get_by_id(game_id)
+            if entry is None:
+                return
+            from core.archive_games import write_from_library
+            write_from_library(folder, entry)
+        except Exception:
+            logger.debug(f"Game card not refreshed for {folder}", exc_info=True)
+
+    def archive_folder_for_game(self, game_id: str) -> str:
+        """The backup folder *game_id*'s saves are filed in now - its newest backup's - or "" with none."""
+        with _index_lock:
+            own = [b for b in self._index if b.game_id == game_id]
+            if not own:
+                return ""
+            return self._game_folder_for_entry(max(own, key=lambda b: b.created_dt))
+
+    def archive_rows(self) -> list[tuple]:
+        """``(game_id, created_dt, game_name, exe_path, name_history, folder, save_paths, origin)`` of every backup:
+        the few fields a listing of archived games reads (core.archive_games), without the deep copies of
+        get_all_backups. *origin* is "local" only for a backup made on this machine (a download is stamped with
+        its provider, a friend's with "p2p")."""
+        with _index_lock:
+            return [(b.game_id, b.created_dt, b.game_name or "", b.exe_path or "",
+                     list(b.name_history or []), self._game_folder_for_entry(b), list(b.save_paths or []),
+                     b.origin or "local")
+                    for b in self._index if b.game_id]
+
+    def archive_folders_for_game(self, game_id: str) -> list[str]:
+        """Every backup folder holding one of *game_id*'s backups (after a rename there can be more than one)."""
+        with _index_lock:
+            return sorted({self._game_folder_for_entry(b) for b in self._index if b.game_id == game_id} - {""})
+
+    def archive_backup_count(self, folder: str) -> int:
+        """How many backups are filed in *folder* on this machine."""
+        with _index_lock:
+            return sum(1 for b in self._index if self._game_folder_for_entry(b) == folder)
+
+    def delete_archive(self, folder: str) -> int:
+        """Delete everything this machine keeps in the backup folder *folder*: every backup filed there, whatever
+        its game_id (a game's older ids live in its folder too), their index and the game's card
+        (core.archive_games). How many backups went.
+
+        This machine's copies only, as delete_backup: the provider's are left alone - the two sides are never
+        deleted together - and each one is tombstoned, so a sync does not bring it back."""
+        if not folder:
+            return 0
+        with _index_lock:
+            rows = [b for b in self._index if self._game_folder_for_entry(b) == folder]
+        by_game: dict[str, list] = {}
+        for b in rows:
+            try:
+                Path(b.zip_path).unlink(missing_ok=True)
+            except OSError as e:
+                logger.warning(f"Could not delete {b.zip_path}: {e}")
+            by_game.setdefault(b.game_id, []).append(b.backup_id)
+        gone = {b.backup_id for b in rows}
+        with _index_lock:
+            self._index = [b for b in self._index if b.backup_id not in gone]
+        self._write_folder_index(folder)       # nothing left: the index, the card and the folder go
+        for gid, bids in by_game.items():
+            self._record_deleted(gid, bids)
+        for bid in gone:
+            self.backup_deleted.emit(bid)
+        logger.info(f"Archive {folder!r} deleted on this machine: {len(gone)} backup(s)")
+        return len(gone)
 
     def _write_folder_index(self, folder: str, game_id: str = ""):
         """Write (or, when nothing is left in it, remove) one backup folder's
@@ -1284,6 +1464,10 @@ class BackupManager(QObject):
             idx_path = self._game_index_path(folder)
             try:
                 idx_path.unlink(missing_ok=True)
+                # The game's card goes with the last of its saves: nothing of it is archived any more
+                # (core.archive_games).
+                from core.archive_games import remove_card
+                remove_card(folder)
                 if idx_path.parent != BACKUP_DIR and idx_path.parent.exists():
                     if not any(idx_path.parent.iterdir()):
                         idx_path.parent.rmdir()
@@ -2676,6 +2860,9 @@ class BackupManager(QObject):
         if not lib_entry:
             return
         from core.registry_saves import is_registry_path
+        from core.zip_guard import save_root_refused
+        # (a path a backup from elsewhere named is kept for the game only where saves can be - see save_root_refused)
+        paths = [p for p in paths if is_registry_path(p) or not save_root_refused(p)]
         existing = list(lib_entry.save_paths or [])
         if merge and existing:
             def _norm(p: str) -> str:
@@ -3002,9 +3189,17 @@ class BackupManager(QObject):
                     _own_keys = {_registry_key_norm(rp)
                                  for rp in ((_lib_for_reg.save_paths or []) if _lib_for_reg else [])
                                  if _is_reg(rp)}
-                    if entry.machine_id and entry.machine_id == get_machine_id():
+                    # "Made on this PC" is told by the row's origin, which only this machine's own backups carry as
+                    # "local" (a download is stamped with its provider, a friend's backup with "p2p") - not by its
+                    # machine_id, which every row states for itself and every offer and export shows to others.
+                    if (entry.origin or "local") == "local":
                         _own_keys |= {_registry_key_norm(rp)
                                       for rp in entry.save_paths if _is_reg(rp)}
+                    # A key this library does not list for the game yet - it never ran on this PC, so detection
+                    # never saw the key - comes back from another PC's or a friend's backup when it is named after
+                    # the game as this PC records it (key_named_for_game), and is then listed for it.
+                    from core.registry_saves import key_named_for_game
+                    _terms = _registry_terms(_lib_for_reg) if _lib_for_reg else []
                     for arc in reg_members:
                         if only_files is not None and arc not in only_files:
                             continue
@@ -3023,9 +3218,12 @@ class BackupManager(QObject):
                                 result.errors.append(
                                     _say('backup.restore_err_registry_payload', name=arc))
                                 continue
+                        named = False
                         if _registry_key_norm(target) not in _own_keys:
-                            _leave_out(arc, f"the registry key {target!r} is not one this game keeps its saves in")  # i18n-ignore (log text)
-                            continue
+                            if not (_terms and key_named_for_game(target, _terms)):
+                                _leave_out(arc, f"the registry key {target!r} is not one this game keeps its saves in")  # i18n-ignore (log text)
+                                continue
+                            named = True
                         data = read_member(zf, arc)
                         try:
                             if export_registry_key(target) == data:
@@ -3035,6 +3233,11 @@ class BackupManager(QObject):
                             pass
                         if import_registry_tree(target, data):
                             result.restored.append(arc)
+                            if named:      # (listed for the game from now on: backed up here, restored as its own)
+                                try:
+                                    self._persist_resolved_paths([target], _lib_for_reg, merge=True)
+                                except Exception as e:
+                                    logger.debug(f"Could not list the registry key for the game: {e}")
                         else:
                             result.failed.append(arc)
                             result.errors.append(
@@ -3098,7 +3301,9 @@ class BackupManager(QObject):
                     result.used_fallback_dir = str(target_path)
                     logger.info(f"Orphan backup restored directly to target_dir: {target_path}")
                 elif not fs_save_paths:
-                    fallback = BACKUP_DIR / f"restored_{backup_id}"
+                    _fb_name = backup_id if is_safe_backup_id(backup_id) else \
+                        "".join(c if c.isalnum() or c in "_-" else "_" for c in str(backup_id))[:160]
+                    fallback = BACKUP_DIR / f"restored_{_fb_name}"      # (never a way out of the archive)
                     _fallback_files = [a for a in zf.namelist()
                                        if not a.endswith('/')
                                        and not arc_name_is_registry(a)]
@@ -3175,7 +3380,13 @@ class BackupManager(QObject):
                     if _single_dir_target is not None:
                         _landing.append(_single_dir_target)
                     _landing_resolved = []
+                    from core.zip_guard import save_root_refused
                     for _r in _landing:
+                        # (a backup made elsewhere says where its saves go: a drive's root, the user's own
+                        # folder or a place where files run by themselves is never one of them)
+                        if save_root_refused(_r):
+                            logger.warning(f"Restore of {backup_id}: {_r} is not a place saves can go - left out")
+                            continue
                         try:
                             _landing_resolved.append(_r.resolve())
                         except (OSError, RuntimeError):
@@ -3508,6 +3719,10 @@ class BackupManager(QObject):
             except Exception as e:
                 logger.warning(f"Failed to migrate {zip_file}: {e}")
 
+        if moved and not list(old_dir.glob("*.zip")):
+            # The saves left: the card that describes them goes with them (core.archive_games).
+            from core.archive_games import move_card
+            move_card(old_folder, current_folder)
         old_index = old_dir / "index.json"
         if old_index.exists():
             try:
@@ -7268,11 +7483,14 @@ class BackupManager(QObject):
         self._record_deleted(game_id, deleted_ids)
         for bid in deleted_ids:
             self.backup_deleted.emit(bid)
-        # Clean up empty game subfolders (keep if index.json remains)
+        # Clean up empty game subfolders (keep if index.json remains). The game's card (core.archive_games)
+        # describes the saves and is not one of them, so it does not count as something left; it is NOT
+        # removed here either - the index write below takes it with the folder only once no row is left.
+        from core.archive_games import RECORD_NAME
         for parent in parents_to_check:
             try:
                 if parent != BACKUP_DIR and parent.exists():
-                    remaining = [f for f in parent.iterdir() if f.name != "index.json"]
+                    remaining = [f for f in parent.iterdir() if f.name not in ("index.json", RECORD_NAME)]
                     if not remaining:
                         (parent / "index.json").unlink(missing_ok=True)
                         parent.rmdir()

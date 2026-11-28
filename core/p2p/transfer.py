@@ -286,6 +286,17 @@ def _trim_label(text: str, limit: int) -> str:
     return text[:limit]
 
 
+def _unsafe_part(part: str) -> bool:
+    """A piece of a peer-supplied path that is not a plain name: a drive or an NTFS stream (any ":" - "C:" joined
+    onto the download folder moves to another drive), control characters, a name Windows maps to a device ("nul",
+    "con.txt") or one it would keep under another name (trailing dots and spaces)."""
+    from core.zip_guard import _DEVICE_NAMES
+    if ":" in part or any(ord(c) < 32 for c in part):
+        return True
+    base = part.rstrip(" .")
+    return not base or base != part or base.split(".", 1)[0].strip().lower() in _DEVICE_NAMES
+
+
 def _safe_filename(name: str, fallback: str = "save.zip") -> str:
     """Strip any path components from a peer-supplied filename.
 
@@ -989,7 +1000,7 @@ def plan_targets(dest, rels) -> list:
     out = []
     for rel in rels:
         parts = [p for p in str(rel).replace("\\", "/").split("/") if p not in ("", ".")]
-        if not parts or ".." in parts:
+        if not parts or ".." in parts or any(_unsafe_part(p) for p in parts):
             raise P2pError(f"invalid name in the transfer: {rel}")
         cur = dest
         fixed: list = []
@@ -2126,6 +2137,10 @@ class ReceiveSession:
             if len(others) != 1:
                 raise P2pError("the downloaded save file is missing")
             save_path = others[0]
+        # (from another computer: marked as coming from the Internet, like any file a friend sends - Windows then
+        # warns before anything in it is opened from Explorer)
+        from core.p2p.attachments import mark_from_internet
+        mark_from_internet(save_path)
         return backup_entry, save_path
 
     def finalize_files(self) -> tuple:

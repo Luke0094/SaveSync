@@ -20,7 +20,7 @@ from i18n import t
 from ui.helpers import PageScrollMixin, lock_min_size, safe_widget as _safe, scaled
 from ui.styles.theme import palette, ThemedMixin
 
-from ui.widgets.library_folders import FolderTree, MenuCombo, _clean_tag_display
+from ui.widgets.library_folders import FolderTree, MenuCombo, NOT_INSTALLED, _clean_tag_display
 from ui.widgets.game_items import GameCard, GameRow, _display_sync_status, library_card_size
 from ui.widgets.page_size import (
     PageSizeCombo, SCOPE_LIBRARY, guarded_render, page_size)
@@ -148,11 +148,17 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
     launch_requested   = Signal(str)
     review_provisional_requested = Signal(str)
     cheats_requested   = Signal(str)
+    # The "Not installed" view (core.archive_games): its cards ask for their card to be edited, or for the
+    # game to be put back into the library.
+    archived_edit_requested = Signal(str)
+    archived_add_requested  = Signal(str)
+    archived_delete_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self._cards: dict[str, QWidget] = {}    # game_id → GameCard or GameRow
+        self._archived: dict = {}                # game_id → ArchivedGame, while the Not installed view is shown
         self._view_mode = "card"                  # default: card view
         self._last_per_row: int = 0               # track columns to avoid needless rebuilds
         self._current_page: int = 1               # library pagination (PAGE_SIZE per page)
@@ -566,7 +572,21 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
 
         self._cards.clear()
         lib = get_library()
-        all_games = lib.all_games()
+        if self._showing_archive():
+            # Not installed: the games whose saves are archived but that are not in the library, from their cards
+            # beside the saves. The whole page - chips, filters, search, sort - works on them, and on nothing else:
+            # they are never counted with the library's own.
+            try:
+                from core.archive_games import archived_games
+                archived = archived_games()
+            except Exception:
+                logger.exception("Library: the archived games could not be listed")
+                archived = []
+            self._archived = {a.entry.id: a for a in archived}
+            all_games = [a.entry for a in archived]
+        else:
+            self._archived = {}
+            all_games = lib.all_games()
 
         # Collect all tags and update the sidebar tag panel
         all_tags = []
@@ -611,7 +631,7 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
 
         # Apply folder filter from sidebar
         folder_filter = self._folder_tree._selected_path
-        if folder_filter and folder_filter != "__all__":
+        if folder_filter and folder_filter not in ("__all__", NOT_INSTALLED):
             games = [g for g in games if g.category == folder_filter
                      or g.category.startswith(folder_filter + "/")]
 
@@ -875,6 +895,14 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
             w = GameCard(entry)
         else:
             w = GameRow(entry)
+        if entry.id in self._archived:
+            # Not installed: title, playtime and rating as on any card; "Add to library" where Play is, and
+            # nothing that only a library game has (backup, sync, folders).
+            w.set_archived(version=self._archived[entry.id].version)
+            w.add_to_library_requested.connect(self.archived_add_requested)
+            w.remove_requested.connect(self.archived_delete_requested)     # (its archive, not a library entry)
+            w.detail_requested.connect(self._on_detail_requested)
+            return w
         for sig in ("backup_requested","restore_requested","remove_requested",
                     "edit_requested","sync_requested","launch_requested",
                     "review_provisional_requested", "cheats_requested"):
@@ -890,7 +918,31 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
 
     def _on_detail_requested(self, game_id: str):
         """Show inline detail panel (or edit dialog for now)."""
+        if game_id in self._archived:
+            self.archived_edit_requested.emit(game_id)       # its card beside the saves, not a library entry
+            return
         self.edit_requested.emit(game_id)
+
+    def _showing_archive(self) -> bool:
+        """The Not installed view is on screen (see _rebuild_view_inner)."""
+        tree = getattr(self, "_folder_tree", None)
+        return bool(tree) and tree._selected_path == NOT_INSTALLED
+
+    def archived_game(self, game_id: str):
+        """The ArchivedGame behind a Not installed card, or None."""
+        return self._archived.get(game_id)
+
+    def refresh_archived(self) -> None:
+        """A not installed game's card was edited: the view reads the cards again."""
+        if self._showing_archive():
+            self._rebuild_view()
+
+    def _view_games(self) -> list:
+        """What the sidebar's chips are read from: the archived games in the Not installed view, the library's
+        otherwise."""
+        if self._showing_archive():
+            return [a.entry for a in self._archived.values()]
+        return get_library().all_games()
 
     def _connect_library(self):
         lib = get_library()
@@ -957,10 +1009,11 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
     def _refresh_tag_sidebar(self):
         """Update folder-tree tag list without rebuilding cards (e.g. after edit)."""
         all_tags: list[str] = []
-        for g in get_library().all_games():
+        games = self._view_games()
+        for g in games:
             all_tags.extend(_clean_tag_display(x) for x in g.tags)
         self._folder_tree.update_tags(all_tags)
-        self._update_language_sidebar(get_library().all_games())
+        self._update_language_sidebar(games)
 
     def _update_language_sidebar(self, games) -> None:
         """Language chips: what the games list; Unknown when some list none."""
@@ -976,10 +1029,17 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
             sorted(languages, key=str.casefold), has_unknown=unknown)
 
     def _on_game_added(self, entry: GameEntry):
-        if entry.id not in self._cards:
+        # (an archived game put back into the library has a card here already - in the Not installed view,
+        # which it now leaves)
+        if entry.id not in self._cards or entry.id in self._archived:
             self._rebuild_view()
 
     def _on_game_updated(self, entry: GameEntry):
+        if self._showing_archive():
+            # The library's games are not on screen, and their chips are not this view's.
+            if entry.id in self._archived:
+                self._rebuild_view()
+            return
         card = self._cards.get(entry.id)
         if card is not None and hasattr(card, "_entry"):
             tags_changed = set(entry.tags) != set(card._entry.tags)
@@ -1001,7 +1061,8 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
             self._refresh_tag_sidebar()
 
     def _on_game_removed(self, gid: str):
-        if gid in self._cards:
+        # (in the Not installed view a removed game is one more archived one)
+        if gid in self._cards or self._showing_archive():
             self._rebuild_view()
 
     def refresh_game_status(self, game_id: str):
@@ -1063,6 +1124,8 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
                     msg = t('library.no_games_match_search_dev')
                 else:
                     msg = t('library.no_games_match_search')
+            elif self._showing_archive():
+                msg = t('library.no_archived_games')
             else:
                 msg = t('library.empty')
             self._empty_lbl.setText(msg)

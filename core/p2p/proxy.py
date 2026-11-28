@@ -107,10 +107,33 @@ def load_credentials(path: Optional[Path] = None,
                      key_fn: Optional[Callable[[], bytes]] = None) -> tuple:
     """(user, password), or ("", "") when there is no login or it cannot be read
     (the proxy then simply refuses - never anything sent without it)."""
+    return _load(path, key_fn)[:2]
+
+
+def login_for(host: str, port, path: Optional[Path] = None,
+              key_fn: Optional[Callable[[], bytes]] = None) -> tuple:
+    """(user, password) for the proxy at *host*:*port* - ("", "") when the login was saved for ANOTHER proxy.
+
+    The login is kept with the address it was typed for, so a proxy address changed afterwards (by hand, or by
+    anything that rewrites the settings) never receives it: SOCKS5 sends it in clear text to whoever answers. A
+    login saved before the address was kept with it is still used, and bound at its next save."""
+    user, password, bound = _load(path, key_fn)
+    if bound and bound != _address(host, port):
+        logger.warning("P2P proxy: the saved login belongs to another proxy address - not sent")
+        return "", ""
+    return user, password
+
+
+def _address(host: str, port) -> str:
+    return f"{str(host or '').strip().lower()}:{int(port or 0)}"
+
+
+def _load(path: Optional[Path] = None, key_fn: Optional[Callable[[], bytes]] = None) -> tuple:
+    """(user, password, bound address) - "" for an address saved before it was kept."""
     path = Path(path) if path is not None else credentials_path()
     stat = _stat_key(path)
     if stat is None:
-        return "", ""
+        return "", "", ""
     with _cred_lock:
         cached = _cred_cache.get(str(path))
         if cached and cached[0] == stat:
@@ -119,21 +142,21 @@ def load_credentials(path: Optional[Path] = None,
         from core.credentials import decrypt_data
         raw = path.read_bytes()
         if not raw.startswith(_FILE_MAGIC):
-            return "", ""
+            return "", "", ""
         doc = json.loads(decrypt_data(raw[len(_FILE_MAGIC):], (key_fn or _default_key)()).decode("utf-8"))
-        got = (str(doc.get("u") or ""), str(doc.get("p") or ""))
+        got = (str(doc.get("u") or ""), str(doc.get("p") or ""), str(doc.get("h") or ""))
     except Exception:
         logger.warning("P2P proxy: the saved login could not be read", exc_info=True)
-        got = ("", "")              # (remembered like a good one: this is asked every second)
+        got = ("", "", "")          # (remembered like a good one: this is asked every second)
     with _cred_lock:
         _cred_cache[str(path)] = (stat, got)
     return got
 
 
 def save_credentials(user: str, password: str, path: Optional[Path] = None,
-                     key_fn: Optional[Callable[[], bytes]] = None) -> bool:
-    """Keep the login, encrypted for this PC. False when it could not be (no
-    key to encrypt with): it is never written as plain text. No login at all
+                     key_fn: Optional[Callable[[], bytes]] = None, host: str = "", port=0) -> bool:
+    """Keep the login, encrypted for this PC, with the proxy address it is for (*host*:*port*: see login_for).
+    False when it could not be (no key to encrypt with): it is never written as plain text. No login at all
     removes the file."""
     path = Path(path) if path is not None else credentials_path()
     user, password = (user or "").strip(), password or ""
@@ -149,8 +172,10 @@ def save_credentials(user: str, password: str, path: Optional[Path] = None,
         return True
     try:
         from core.credentials import encrypt_data
-        blob = _FILE_MAGIC + encrypt_data(
-            json.dumps({"u": user, "p": password}).encode("utf-8"), (key_fn or _default_key)())
+        doc = {"u": user, "p": password}
+        if host:
+            doc["h"] = _address(host, port)
+        blob = _FILE_MAGIC + encrypt_data(json.dumps(doc).encode("utf-8"), (key_fn or _default_key)())
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_bytes(blob)
@@ -172,7 +197,7 @@ def configured() -> Optional[Proxy]:
     port = cfg.get("p2p_proxy_port", 0)
     if not valid_host(host) or not valid_port(port):
         raise ProxyError("the SOCKS5 proxy is switched on in Settings but its address is not set")
-    user, password = load_credentials()
+    user, password = login_for(host, port)
     return Proxy(host, int(port), user, password, local_dns=bool(cfg.get("p2p_proxy_local_dns", False)))
 
 

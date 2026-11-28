@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 # App identity
 APP_NAME = "SaveSync"
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.6.0"
 APP_ID = "com.savesync.app"
 GITHUB_REPO = "Luke0094/SaveSync-Your-saves-everywhere"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
@@ -243,10 +243,18 @@ RESTORE_QUIET_SECONDS = 600
 CAMEL_SPLIT_RE = r'(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])'
 
 
+# The head of a version marker, up to its number: "v" / "ver" / "version", "b" / "build", "r" / "rel" / "release" -
+# then separators. A bare "r" is NOT one before a lone 15 or 18: "R18", "R-18", "R15" are age ratings, which
+# Japanese titles carry, not releases ("r180", "r18.2" and "release 18" still are).
+VERSION_HEAD = (r'(?:(?:v(?:er(?:sion)?)?|b(?:uild)?|rel(?:ease)?)[\s._\-]*'
+                r'|r[\s._\-]*(?!1[58](?![._\-,]?\d)))')
+
+
 def strip_version_tokens(name: str) -> str:
     """Remove version/build markers and DLsite product codes from a
     game/folder name: ``v1.2``, ``V0.5.3b``, ``ver 2``, ``version 3.0``,
-    ``b12``, ``build 15``, ``Build-2024.1``, ``v1,27`` (a comma sat where a
+    ``b12``, ``build 15``, ``Build-2024.1``, ``r12``, ``release 3`` (never the age
+    rating ``R18`` - see VERSION_HEAD), ``v1,27`` (a comma sat where a
     period belongs — seen on a real release), ``[RJ123456]``/``RE``/``VJ``
     codes — these change across game updates or disappear on other
     stores while the game stays the same, so identity comparisons
@@ -257,20 +265,30 @@ def strip_version_tokens(name: str) -> str:
     "Example Game 3", "Example Game V" and "Example Game RE4" keep their
     sequel identity (version markers must be followed by digits; DLsite
     codes need at least 4 digits).
+
+    Each version goes out WHOLE, read as locate_version_token reads it -
+    "v0_7_1EA" all of it, underscores and stage included, never "v0_7"
+    with "_1EA" left behind in the name; "V2ray" stays a name. With it the
+    separators and an opening bracket before it, a closing one after it.
     """
     import re
     if not name:
         return name
+    out, pos = [], 0
+    for start, end in _version_spans(name):
+        while start > pos and name[start - 1] in " \t._-([":
+            start -= 1
+        while end < len(name) and name[end] in ")]":
+            end += 1
+        out += [name[pos:start], " "]
+        pos = end
+    out.append(name[pos:])
     # (?<![a-zA-Z0-9]) instead of \b: underscores are word chars, so \b never
-    # fires in names like "MyGame_v0.5_build12". The trailing
-    # (?![a-zA-Z0-9]) keeps tokens whole: "V2ray" and "RJ123456abc" are
-    # names, not markers; "v0.5b" (single letter suffix) is still one.
+    # fires in names like "MyGame_RJ123456". The trailing (?![a-zA-Z0-9])
+    # keeps codes whole: "RJ123456abc" is a name, not a code.
     cleaned = re.sub(
-        r'[\s._\-\(\[]*(?<![a-zA-Z0-9])'
-        r'(?:(?:v(?:er(?:sion)?)?|b(?:uild)?)[\s._\-]*\d+(?:[._\-,]\d+)*[a-z]?'
-        r'|(?:RJ|RE|VJ)\d{4,10})'
-        r'(?![a-zA-Z0-9])[\)\]]*',
-        ' ', name, flags=re.IGNORECASE,
+        r'[\s._\-\(\[]*(?<![a-zA-Z0-9])(?:RJ|RE|VJ)\d{4,10}(?![a-zA-Z0-9])[\)\]]*',
+        ' ', "".join(out), flags=re.IGNORECASE,
     )
     cleaned = re.sub(r'\s{2,}', ' ', cleaned).strip(' ._-')
     return cleaned or name
@@ -296,7 +314,7 @@ def strip_dlsite_code(name: str) -> str:
     return cleaned or name
 
 
-# The version marker's head ("v", "ver", "version", "b", "build" and the number
+# The version marker's head (VERSION_HEAD: "v"/"ver"/"version", "b"/"build", "r"/"rel"/"release", and the number
 # that follows). Only the HEAD is a regex: what may trail the number is decided
 # in locate_version_token, so a version is read whole or not at all.
 _VERSION_HEAD_RE = None
@@ -310,14 +328,16 @@ _VERSION_STAGE_RE = None
 def locate_version_token(name: str):
     """(start, end) of the version marker in *name*, or None.
 
-    The marker is the head ("v", "ver", "version", "b", "build"), then the whole
+    The marker is the head ("v", "ver", "version", "b", "build", "r", "rel", "release" - never the age rating
+    "R18": VERSION_HEAD), then the whole
     run of numbers joined by ``.``, ``_``, ``-`` or ``,`` ("v1.2.3", "v0_7_1",
     "v1,27"), then at most one glued suffix:
 
     - a release stage - ``EA`` (early access), ``alpha``, ``beta``, ``rc2``,
       ``fix1`` - after any version;
     - a build letter - ``b`` in "v1.2b" - after any version, and after a version
-      with SEVERAL numbers up to two letters and a digit ("v1.0ex", "v1.2b3").
+      with SEVERAL numbers up to two letters and a digit ("v1.0ex", "v1.2b3");
+      more numbers may follow the letter ("r2b.003", "v1a.2") and are the version too.
 
     A single number does not take a longer word: "V2ray" is a name, not a
     version. Whatever follows must end the token: a suffix that is not one of the
@@ -327,33 +347,44 @@ def locate_version_token(name: str):
     wrong version is worse than none, since it is shown as the release's identity.
 
     Used for the label of a release (find_version_near) and for taking the whole
-    marker out of a display name. strip_version_tokens - which builds the
-    cloud-folder identity of a game - is deliberately not this function and is not
-    changed by it.
+    marker out of a display name - and, every marker of a name in turn
+    (_version_spans), by strip_version_tokens.
     """
+    return next(_version_spans(name or ""), None)
+
+
+def _version_spans(name: str):
+    """(start, end) of every version marker in *name*, in order - each read whole, by locate_version_token's rule."""
     import re
     global _VERSION_HEAD_RE, _VERSION_STAGE_RE
     if not name:
-        return None
+        return
     if _VERSION_HEAD_RE is None:
         _VERSION_HEAD_RE = re.compile(
-            r'(?<![a-zA-Z0-9])(?:v(?:er(?:sion)?)?|b(?:uild)?)[\s._\-]*'
+            r'(?<![a-zA-Z0-9])' + VERSION_HEAD +
             r'\d+(?:[._\-,]\d+)*', re.IGNORECASE)
         _VERSION_STAGE_RE = re.compile(
             r'(?:alpha|beta|hotfix\d*|fix\d*|rc\d*|ea\d*)(?![a-zA-Z0-9])', re.IGNORECASE)
+    last = 0
     for m in _VERSION_HEAD_RE.finditer(name):
+        if m.start() < last:
+            continue                           # (inside the marker just read: "b3" of "v1.2b3")
         rest = name[m.end():]
         # ASCII only, like the pattern this replaces: "v1.0日本語" is still v1.0
         if not rest or not re.match(r'[a-zA-Z0-9]', rest):
-            return m.start(), m.end()          # the number ends the token
+            last = m.end()
+            yield m.start(), m.end()           # the number ends the token
+            continue
         multi = re.search(r'[._\-,]', re.sub(r'^[^\d]*', '', m.group(0))) is not None
         suffix = _VERSION_STAGE_RE.match(rest)
         if suffix is None:
+            # A build letter may be followed by more numbers: "r2b.003", "v1a.2" - the version goes on after it,
+            # whole ("r2b" alone left ".003" behind in the name).
             letters = r'[a-z]{1,2}\d?' if multi else r'[a-z]'
-            suffix = re.match(letters + r'(?![a-zA-Z0-9])', rest, re.IGNORECASE)
+            suffix = re.match(letters + r'(?:[._\-,]\d+)*(?![a-zA-Z0-9])', rest, re.IGNORECASE)
         if suffix is not None:
-            return m.start(), m.end() + suffix.end()
-    return None
+            last = m.end() + suffix.end()
+            yield m.start(), last
 
 
 def extract_version_token(name: str) -> str:

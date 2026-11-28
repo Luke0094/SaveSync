@@ -1893,7 +1893,7 @@ class OverlayWidget(QWidget, ScreenSignalMixin):
         self._title.setText(t("app.name"))
         self._message.setText(
             f"<b>{game_name}</b><br>"
-            f"<span style='color:{palette('text_hint')};font-size:{scaled(11, self)}px;'>"
+            f"<span style='color:{palette('text_secondary')};font-size:{scaled(11, self)}px;'>"
             f"{t(f'overlay.{hint_key}', **(hint_args or {}))}</span>"
         )
         self._hide_dashboard()
@@ -1994,7 +1994,7 @@ class OverlayWidget(QWidget, ScreenSignalMixin):
         _ref_txt = f" · {t('unknown_history.folder_ref', folder=html.escape(_ref))}" if _ref else ""
         self._message.setText(
             f"<b>{game_name}</b> {t('overlay.detected_msg')}<br>"
-            f"<span style='color:{palette('text_hint')};font-size:{scaled(11, self)}px;'>{t('overlay.save_detected')}{_ref_txt}</span>"
+            f"<span style='color:{palette('text_secondary')};font-size:{scaled(11, self)}px;'>{t('overlay.save_detected')}{_ref_txt}</span>"
         )
         self._hide_dashboard()
         self._clear_buttons()
@@ -2353,7 +2353,7 @@ class OverlayWidget(QWidget, ScreenSignalMixin):
         _kind = "path_sibling" if same_install else "path_changed"
         self._message.setText(
             f"<b>{t(f'overlay.{_kind}_msg', game=game_name)}</b><br>"
-            f"<span style='color:{palette('text_hint')};font-size:{scaled(11, self)}px;'>"
+            f"<span style='color:{palette('text_secondary')};font-size:{scaled(11, self)}px;'>"
             f"{t(f'overlay.{_kind}_hint')}</span>"
         )
         self._hide_dashboard()
@@ -2409,7 +2409,7 @@ class OverlayWidget(QWidget, ScreenSignalMixin):
             else "overlay.overwrite_conflict_hint"
         self._message.setText(
             f"<b>{t('overlay.overwrite_conflict_msg', game=game_name)}</b><br>"
-            f"<span style='color:{palette('text_hint')};font-size:{scaled(11, self)}px;'>"
+            f"<span style='color:{palette('text_secondary')};font-size:{scaled(11, self)}px;'>"
             f"{t(_hint_key)}</span>"
         )
         self._hide_dashboard()
@@ -2442,7 +2442,7 @@ class OverlayWidget(QWidget, ScreenSignalMixin):
         self._title.setText(t("app.name"))
         self._message.setText(
             f"<b>{proc_name}</b> {t('overlay.unverified_match_msg', game=game_name)}<br>"
-            f"<span style='color:{palette('text_hint')};font-size:{scaled(11, self)}px;'>"
+            f"<span style='color:{palette('text_secondary')};font-size:{scaled(11, self)}px;'>"
             f"{t('overlay.unverified_match_hint')}</span>"
         )
         self._hide_dashboard()
@@ -2500,7 +2500,7 @@ class OverlayWidget(QWidget, ScreenSignalMixin):
             self._title.setText(t("overlay.save_unbacked_title"))
             self._message.setText(
                 f"{t('overlay.save_unbacked_msg', game=game_name)}<br>"
-                f"<span style='color:{palette('text_hint')};font-size:{scaled(11, self)}px;'>"
+                f"<span style='color:{palette('text_secondary')};font-size:{scaled(11, self)}px;'>"
                 f"{t('overlay.save_unbacked_hint')}</span>"
             )
         else:
@@ -2510,7 +2510,7 @@ class OverlayWidget(QWidget, ScreenSignalMixin):
             hint_key = "overlay.restore_undone_hint" if after_restore else "overlay.save_reverted_hint"
             self._message.setText(
                 f"{t(msg_key, game=game_name)}<br>"
-                f"<span style='color:{palette('text_hint')};font-size:{scaled(11, self)}px;'>"
+                f"<span style='color:{palette('text_secondary')};font-size:{scaled(11, self)}px;'>"
                 f"{t(hint_key)}</span>"
             )
         self._hide_dashboard()
@@ -3154,10 +3154,14 @@ class OverlayWidget(QWidget, ScreenSignalMixin):
 
     def bring_pointer_to_notice(self) -> bool:
         """The hotkey, pressed while an in-game notice is on screen (a backup was made, a sync ran) over a game that has
-        hidden its pointer: the notice takes the pointer and stays until it is closed or answered, instead of being
-        swapped for the dashboard. The notice is what the player wants to reach - to close it, or "don't show
-        again" - and with no pointer the hotkey was the only way to get one, and it took the notice away. A second
-        press, with the pointer already here, does what it always did. True when it did this.
+        hidden its pointer: the notice takes the pointer, instead of being swapped for the dashboard. The notice is
+        what the player wants to reach - to close it, or "don't show again" - and with no pointer the hotkey was the
+        only way to get one, and it took the notice away. A second press, with the pointer already here, does what it
+        always did. True when it did this.
+
+        It is still a notice, and it still expires: its countdown starts again in full (the player is on the way to
+        it) and the pointer resting on it holds it, as anywhere on the card. Reached by nobody, it goes by itself and
+        takes the pointer with it - kept "until it is closed", it left the pointer over the game for good.
 
         A game that shows its own cursor is left alone: the notice can be clicked as it is, and the press opens the
         dashboard as before. Over exclusive fullscreen (the notice drawn as a picture) the game has no pointer to show."""
@@ -3174,8 +3178,9 @@ class OverlayWidget(QWidget, ScreenSignalMixin):
                 return False
         self._interactive_view = True
         self._notice_pointer_requested = True
-        self._auto_hide_timer.stop()
-        self._auto_hide_ms = 0                     # (it stays until it is closed: the player is on the way to it)
+        # (the whole countdown again, not "until it is closed": see above)
+        self._auto_hide_ms = self._auto_hide_ms or _AUTO_HIDE_MS
+        self._auto_hide_timer.start(self._auto_hide_ms)
         if presenting:
             self._xp_cursor_timer.start()
             self._xp_cursor_tick()

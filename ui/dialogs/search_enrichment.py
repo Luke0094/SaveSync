@@ -42,14 +42,9 @@ def _inspect_url(info) -> str:
 
 
 def _open_inspect_url(url: str):
-    url = (url or "").strip()
-    # A web page, and only that: the address comes off scraped pages, and on
-    # Windows webbrowser hands anything else to the shell as it is (file:,
-    # a share, Windows' own ms- handlers).
-    if url.lower().startswith(("http://", "https://")):
-        webbrowser.open(url)
-    elif url:
-        logger.warning(f"Not opening {url!r}: not a web page")  # i18n-ignore (log text)
+    # A web page, and only that: the address comes off scraped pages (see ui.helpers.open_web_page).
+    from ui.helpers import open_web_page
+    open_web_page(url)
 
 
 class CandidatePreviewDialog(QDialog):

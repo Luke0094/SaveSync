@@ -122,6 +122,14 @@ class StarRating(QWidget):
     def value(self) -> float:
         return self._value
 
+    def column_width(self) -> int:
+        """A width every score fits in ("3.75", the unrated dash) - for stars kept in one column, row under row,
+        whatever each row's own number is."""
+        self._num.ensurePolished()
+        fm = self._num.fontMetrics()
+        widest = max(fm.horizontalAdvance(s) for s in ("4.75", "5", t("rating.unrated_short")))
+        return self._stars_width + 4 + widest + 4
+
     def refresh_styles(self):
         """Re-read the palette: stars on paint, the number on its stylesheet."""
         self._apply()

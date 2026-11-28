@@ -167,7 +167,7 @@ if [ -z "${TOOL}" ]; then
     TOOL="${ROOT}/build/appimagetool-${ARCH}.AppImage"
     if [ ! -x "${TOOL}" ]; then
         say "fetching appimagetool"
-        URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage"
+        URL="${APPIMAGETOOL_URL:-https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage}"
         mkdir -p "${ROOT}/build"
         if command -v curl >/dev/null 2>&1; then
             curl -fL --retry 3 -o "${TOOL}" "${URL}"
@@ -177,6 +177,17 @@ if [ -z "${TOOL}" ]; then
             die "neither curl nor wget available, and appimagetool is not on PATH"
         fi
         chmod +x "${TOOL}"
+    fi
+    # A downloaded program is run below: check it. APPIMAGETOOL_SHA256 (and APPIMAGETOOL_URL to fetch a fixed release
+    # instead of "continuous") pins it; without one, its hash is printed so it can be pinned for the next build.
+    if command -v sha256sum >/dev/null 2>&1; then
+        GOT="$(sha256sum "${TOOL}" | cut -d' ' -f1)"
+        if [ -n "${APPIMAGETOOL_SHA256:-}" ]; then
+            [ "${GOT}" = "${APPIMAGETOOL_SHA256}" ] || { rm -f "${TOOL}"; die "appimagetool checksum mismatch (got ${GOT})"; }
+            say "appimagetool checksum verified"
+        else
+            say "WARNING: appimagetool not pinned - sha256 ${GOT}; set APPIMAGETOOL_SHA256 to verify it on the next build"
+        fi
     fi
 fi
 

@@ -104,7 +104,8 @@ class UpdateAvailableDialog(QDialog):
         root.addWidget(sheet)
 
     def _open_page(self):
-        webbrowser.open(self._info.html_url)
+        from ui.helpers import open_web_page
+        open_web_page(self._info.html_url)       # (the release feed's address: a web page, or nothing)
         self.accept()
 
 

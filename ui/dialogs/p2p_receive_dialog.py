@@ -133,12 +133,16 @@ class P2pReceiveDialog(QDialog):
 
         # ── Offer (hidden until one arrives) ────────────────────────────
         self._offer_title_lbl = QLabel()
+        # Plain text, both of them: the sender's name, the game's and the file's are the peer's own words, and as
+        # rich text an "<img src=\\host\...>" in one would be fetched (and signed in to) just by showing the offer.
+        self._offer_title_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._offer_title_lbl.setStyleSheet(f"font-weight:700;font-size:{scaled(13, self)}px;")
         self._offer_title_lbl.setWordWrap(True)
         self._offer_title_lbl.setVisible(False)
         outer.addWidget(self._offer_title_lbl)
 
         self._offer_detail_lbl = QLabel()
+        self._offer_detail_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._offer_detail_lbl.setWordWrap(True)
         self._offer_detail_lbl.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)

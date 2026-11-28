@@ -61,10 +61,11 @@ def cloud_config_path() -> str:
 def meaningful_signature() -> str:
     """A hash of what describes the library and the settings, without what changes all the time."""
     from core.config_manager import get_config
-    from core.config_transfer import _MACHINE_SPECIFIC_KEYS
+    from core.config_transfer import _MACHINE_SPECIFIC_KEYS, crosses_machines
     from core.library import get_library
     settings = {k: v for k, v in get_config().get_all().items()
-                if k not in _MACHINE_SPECIFIC_KEYS and not any(m in k for m in _NOISY_SETTING_MARKS)}
+                if k not in _MACHINE_SPECIFIC_KEYS and crosses_machines(k)
+                and not any(m in k for m in _NOISY_SETTING_MARKS)}
     games = sorted(
         ({k: v for k, v in g.to_dict().items() if k not in _VOLATILE_GAME_FIELDS} for g in get_library().all_games()),
         key=lambda d: (str(d.get("name", "")), str(d.get("id", ""))))

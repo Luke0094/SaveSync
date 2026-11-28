@@ -62,6 +62,27 @@ _MACHINE_SPECIFIC_KEYS = frozenset({
     # it simply never matches — no harm done.
 })
 
+# Settings that never leave this machine and are never taken from another - an export, an import, the copy on the
+# provider. The outer encryption of a .savesync file uses one key every installation shares (see
+# _derive_transfer_key): anyone can make one, so a file must not be able to set where this PC's backups go (the
+# providers and their logins), where its P2P traffic goes (proxy, Tor, the port, UPnP) or where received files land,
+# nor switch off the update notice. Every "sync_*" key but sync_timeout is a provider's.
+_NEVER_CROSSES_MACHINES = frozenset({
+    "providers_connected", "provider_was_connected",
+    "p2p_files_dir", "p2p_port", "p2p_upnp", "p2p_tls", "p2p_proxy", "p2p_tor",
+    "p2p_proxy_host", "p2p_proxy_port", "p2p_proxy_local_dns",
+    "p2p_friends_online", "p2p_friends_media", "p2p_friends_autolock_minutes",
+    "check_for_updates",
+})
+_SHARED_SYNC_KEYS = frozenset({"sync_timeout"})
+
+
+def crosses_machines(key: str) -> bool:
+    """A setting that may travel between machines (export, import, the provider's copy)."""
+    if key in _MACHINE_SPECIFIC_KEYS or key in _NEVER_CROSSES_MACHINES:
+        return False
+    return not (key.startswith("sync_") and key not in _SHARED_SYNC_KEYS)
+
 
 # ── Export ──────────────────────────────────────────────────────────────────
 
@@ -90,8 +111,7 @@ def export_config(include_credentials: bool = True,
     from core.machine import get_machine_id
 
     all_settings = get_config().get_all()
-    settings = {k: v for k, v in all_settings.items()
-                if k not in _MACHINE_SPECIFIC_KEYS}
+    settings = {k: v for k, v in all_settings.items() if crosses_machines(k)}
 
     library = [g.to_dict() for g in get_library().all_games()]
 
@@ -199,8 +219,8 @@ def preview_import(parsed: dict) -> dict:
     # Settings diff
     settings_diff = []
     for k, v in imported_settings.items():
-        if k in _MACHINE_SPECIFIC_KEYS:
-            continue
+        if not crosses_machines(k):
+            continue                # (never applied: see _NEVER_CROSSES_MACHINES)
         if current_settings.get(k) != v:
             settings_diff.append(k)
 
@@ -219,13 +239,15 @@ def preview_import(parsed: dict) -> dict:
         exe = gd.get("exe_path", "")
         saves = gd.get("save_paths", [])
         has_valid = False
-        if exe and Path(exe).exists():
+        # (a share's path is never touched: asking whether it exists signs in to that computer - see is_unc_path)
+        from core.launch_trust import is_unc_path as _is_unc
+        if exe and not _is_unc(exe) and Path(exe).exists():
             has_valid = True
         from core.registry_saves import is_registry_path as _is_reg
         for sp in saves:
             # Registry entries count as valid: they are user-relative
             # pointers, meaningful on any machine.
-            if sp and (_is_reg(sp) or Path(sp).exists()):
+            if sp and (_is_reg(sp) or (not _is_unc(sp) and Path(sp).exists())):
                 has_valid = True
                 break
         if not has_valid and (exe or saves):
@@ -286,8 +308,8 @@ def apply_import(
     if import_settings:
         imported_settings = parsed.get("settings", {})
         for k, v in imported_settings.items():
-            if k in _MACHINE_SPECIFIC_KEYS:
-                continue
+            if not crosses_machines(k):
+                continue            # (a file never sets these: see _NEVER_CROSSES_MACHINES)
             config.set(k, v)
             summary["settings_applied"] += 1
         config.save()
@@ -305,6 +327,7 @@ def apply_import(
             if existing:
                 # Merge into existing game
                 _merge_game(existing, gd, merge_strategy, machine_paths=machine_paths)
+                _drop_remote_paths(existing)
                 cleared = _clear_invalid_paths(existing) if machine_paths else False
                 if cleared:
                     summary["paths_cleared"].append(name)
@@ -315,6 +338,7 @@ def apply_import(
                 new_entry = GameEntry.from_dict(gd)
                 import uuid
                 new_entry.id = str(uuid.uuid4())
+                _drop_remote_paths(new_entry)
                 cleared = _clear_invalid_paths(new_entry)
                 if not machine_paths:
                     _drop_foreign_paths(new_entry)
@@ -332,10 +356,22 @@ def apply_import(
         if source_machine == get_machine_id():
             try:
                 from core.credentials import get_credential_store
-                ok = get_credential_store().import_credentials(
-                    parsed["credentials_export"]
-                )
+                store = get_credential_store()
+                ok = store.import_credentials(parsed["credentials_export"])
                 summary["credentials_imported"] = ok
+                # The providers whose logins this installation itself exported come back connected (a reinstall,
+                # a restore): the provider settings in the file are never taken (see _NEVER_CROSSES_MACHINES).
+                imported = list(getattr(store, "last_imported_providers", []) or [])
+                if imported:
+                    providers = list(config.get("sync_providers", []) or [])
+                    connected = dict(config.get("providers_connected", {}) or {})
+                    for pid in imported:
+                        if pid not in providers:
+                            providers.append(pid)
+                        connected[pid] = True
+                    config.set("sync_providers", providers)
+                    config.set("providers_connected", connected)
+                    config.save()
             except Exception as e:
                 logger.warning(f"Credential import failed: {e}")
         else:
@@ -396,6 +432,15 @@ def _merge_game(existing: 'GameEntry', imported_dict: dict,
         for path, label in imported_versions.items():
             merged_versions.setdefault(path, label)
         existing.exe_path_versions = merged_versions
+
+    # Versions typed by hand, per program: union, the local one winning on a program both sides typed one for.
+    imported_overrides = imported_dict.get("version_overrides") or {}
+    if isinstance(imported_overrides, dict) and imported_overrides:
+        merged_overrides = dict(existing.version_overrides or {})
+        for path, version in imported_overrides.items():
+            if isinstance(path, str) and isinstance(version, str) and version.strip():
+                merged_overrides.setdefault(path, version.strip()[:80])
+        existing.version_overrides = merged_overrides
 
     # Descriptive metadata: fill only fields that are empty locally
     for fill_key in ("description", "developer", "release_year",
@@ -479,6 +524,35 @@ def _drop_foreign_paths(entry: 'GameEntry') -> None:
     entry.cloud_metadata = {"merged_from": merged_from} if merged_from else {}
 
 
+def _drop_remote_paths(entry: 'GameEntry') -> bool:
+    """Take every path on another computer (a UNC share, in any spelling: core.launch_trust.is_unc_path) off an
+    entry that came in by import or sync - the program, its versions, the save folders. Nothing is asked of the
+    disk to decide it. Such a path in the library is touched again and again (the card's icon, the process
+    monitor's lookups, the folder watcher), and each touch signs in to that computer with the user's credentials:
+    a file that puts one there needs no further click. A share kept on purpose is reached by a mapped drive letter.
+    True when anything was dropped."""
+    from core.launch_trust import is_unc_path
+    dropped = False
+    if entry.exe_path and is_unc_path(entry.exe_path):
+        entry.exe_path = ""
+        dropped = True
+    for attr in ("save_paths", "excluded_save_paths"):
+        paths = list(getattr(entry, attr, None) or [])
+        kept = [p for p in paths if not is_unc_path(p)]
+        if len(kept) != len(paths):
+            setattr(entry, attr, kept)
+            dropped = True
+    versions = dict(entry.exe_path_versions or {})
+    kept_v = {p: lbl for p, lbl in versions.items() if not is_unc_path(p)}
+    if len(kept_v) != len(versions):
+        entry.exe_path_versions = kept_v
+        dropped = True
+    if dropped:
+        entry.save_paths_confirmed = False
+        logger.warning(f"Import: paths on another computer (network shares) left out of {entry.name!r}")
+    return dropped
+
+
 def _clear_invalid_paths(entry: 'GameEntry') -> bool:
     """Clear paths that don't exist on this machine. Returns True if any were cleared.
 
@@ -488,12 +562,13 @@ def _clear_invalid_paths(entry: 'GameEntry') -> bool:
     would permanently lose the registry-save wiring on config import.
     """
     from core.registry_saves import is_registry_path
+    from core.launch_trust import is_unc_path
     cleared = False
-    if entry.exe_path and not Path(entry.exe_path).exists():
+    if entry.exe_path and (is_unc_path(entry.exe_path) or not Path(entry.exe_path).exists()):
         entry.exe_path = ""
         cleared = True
     valid_saves = [sp for sp in entry.save_paths
-                   if is_registry_path(sp) or Path(sp).exists()]
+                   if is_registry_path(sp) or (not is_unc_path(sp) and Path(sp).exists())]
     if len(valid_saves) < len(entry.save_paths):
         cleared = True
     entry.save_paths = valid_saves

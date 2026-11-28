@@ -113,6 +113,15 @@ class ConfigImportPreviewDialog(QDialog):
             summary.setObjectName("dialog_desc")
             summary.setWordWrap(True)
             layout.addWidget(summary)
+        if n_diff:
+            # Which ones, not only how many: a file anyone can make is shown for what it would change.
+            names = sorted(preview.get("settings_diff", []))
+            shown = ", ".join(names[:15]) + (f", … (+{len(names) - 15})" if len(names) > 15 else "")
+            changed = QLabel(t("config_transfer.settings_changed_names", names=shown))
+            changed.setTextFormat(Qt.TextFormat.PlainText)
+            changed.setObjectName("dialog_desc")
+            changed.setWordWrap(True)
+            layout.addWidget(changed)
 
         if n_invalid:
             note = QLabel(t("config_transfer.invalid_paths_note"))

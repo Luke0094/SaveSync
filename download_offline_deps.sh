@@ -21,7 +21,7 @@ if [ -z "${PY}" ]; then
     exit 1
 fi
 
-"${PY}" -m pip download -r requirements.txt -d offline_deps
+"${PY}" -m pip download -r requirements.txt -c constraints.txt -d offline_deps
 CODE=$?
 
 # langdetect has no wheel on PyPI, only a source dist -- pip download would
@@ -33,7 +33,7 @@ CODE=$?
 # needed. Same fix tests/download_offline_deps.sh already uses.
 if [ ${CODE} -eq 0 ]; then
     rm -f offline_deps/langdetect-*.tar.gz
-    "${PY}" -m pip wheel langdetect --no-deps -w offline_deps
+    "${PY}" -m pip wheel langdetect -c constraints.txt --no-deps -w offline_deps
     CODE=$?
 fi
 

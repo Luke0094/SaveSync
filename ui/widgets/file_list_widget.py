@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 from i18n import t
 from ui.helpers import scaled
 from core import fmt_size as _fmt_size
-from core.backup import _is_skip_file, _BACKUP_SKIP_DIRS
+from core.backup import _is_skip_file, _is_in_skipped_subdir, _declared_chain_dirs
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +55,7 @@ class FileListWidget(QWidget):
         #   binned   -> leaves the list, and IS restorable
         self._deleted_files: set[str] = set()
         self._cancel_event = threading.Event()  # thread-safe cancellation flag
+        self._count_gen = [0]                    # the newest count's number (see _update_count_label)
         self._bg_thread: Optional[threading.Thread] = None  # track background count thread
 
         self._build_toggle()
@@ -162,36 +163,27 @@ class FileListWidget(QWidget):
         count_lbl = self._count_lbl
         # Local reference to event — safe even after widget destruction
         cancel_event = self._cancel_event
+        # What a backup of the folder would hold (core.backup.save_folder_totals): no engine data -
+        # Ren'Py's own `sync` mirror -, no asset folder, no unticked file. Counted again on every tick
+        # or untick; only the newest count may write the label (the generation, a plain list the
+        # thread can read after the widget is gone).
+        game_id = self._game_id
+        unticked = set(self._excluded_files)
+        self._count_gen[0] += 1
+        my_gen, gen_box = self._count_gen[0], self._count_gen
 
         def _count():
-            count = 0
-            total_size = 0
-            _FILE_COUNT_LIMIT = 10000
-            _TIME_LIMIT = 2.0
-            import time
-            _start = time.monotonic()
-            _timed_out = False
             try:
-                for f in Path(path).rglob("*"):
-                    if cancel_event.is_set():
-                        return  # Widget destroyed — stop early
-                    if f.is_file() and not _is_skip_file(f):
-                        count += 1
-                        try:
-                            total_size += f.stat().st_size
-                        except OSError:
-                            pass
-                        if count >= _FILE_COUNT_LIMIT:
-                            break
-                    if count % 200 == 0 and time.monotonic() - _start > _TIME_LIMIT:
-                        _timed_out = True
-                        break
-            except (PermissionError, OSError):
-                pass
-            if cancel_event.is_set():
-                return  # Widget destroyed — don't update UI
+                from core.backup import save_folder_totals
+                count, total_size, cut = save_folder_totals(
+                    path, game_id=game_id, excluded=unticked, cancel=cancel_event,
+                    max_files=10000, time_limit=2.0)
+            except Exception:
+                return
+            if cancel_event.is_set() or gen_box[0] != my_gen:
+                return  # Widget destroyed, or a newer count is on its way — don't update UI
 
-            suffix = "+" if count >= _FILE_COUNT_LIMIT or _timed_out else ""
+            suffix = "+" if cut else ""
             text = f"({count}{suffix} {t('file_list.files')}, {_fmt_size(total_size)})"
 
             # Double-check cancellation right before touching the Qt object
@@ -290,6 +282,7 @@ class FileListWidget(QWidget):
 
         # Directory — list files with filtering
         files_shown = 0
+        keep = _declared_chain_dirs(self._game_id) if self._game_id else frozenset()
         try:
             for f in sorted(p.rglob("*")):
                 if not f.is_file():
@@ -299,11 +292,9 @@ class FileListWidget(QWidget):
                     continue
                 # Skip asset subdirectories
                 try:
-                    rel_parts = f.relative_to(p).parts
-                    if any(part.lower() in _BACKUP_SKIP_DIRS for part in rel_parts[:-1]):
-                        continue
-                    from core.skip_dirs import engine_data_between
-                    if engine_data_between(p, rel_parts):
+                    # (the backup's own rule: asset folders and engine data - Ren'Py's `sync` mirror -
+                    # out, a save chain declared for the game spared)
+                    if _is_in_skipped_subdir(f, p, keep):
                         continue
                     rel_path = str(f.relative_to(p))
                 except ValueError:
@@ -456,6 +447,7 @@ class FileListWidget(QWidget):
                 logger.debug(f"Could not persist excluded file state: {e}")
 
         self.selection_changed.emit()
+        self._update_count_label()          # (an unticked file is not in the backup: not in the count either)
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -516,6 +508,7 @@ class FileListWidget(QWidget):
         if getattr(self, "_files_built", False):
             self._build_file_list()
             self._sync_select_all_visibility()
+        self._update_count_label()
 
     def get_excluded_files(self) -> set[str]:
         """Return set of relative paths the user has excluded."""
@@ -537,6 +530,7 @@ class FileListWidget(QWidget):
                 btn.setText("✕")
                 btn.setToolTip(t("file_list.exclude_file"))
                 cb.setStyleSheet("")
+        self._update_count_label()          # (the count leaves the unticked files out)
 
     def get_path(self) -> str:
         return self._path

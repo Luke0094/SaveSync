@@ -20,6 +20,22 @@ from typing import Iterable
 
 from core.constants import USER_DATA_DIR
 
+# The most pixels a picture may have to be decoded. Pictures come off web pages and a friend's chat; a small file can
+# declare a huge canvas (a decompression bomb), and Pillow's own limit (89 Mpx, an error only past twice that) still
+# lets ~0.5 GB be allocated for one. 40 Mpx is far past any cover or screenshot (8K is 33 Mpx).
+PILLOW_MAX_PIXELS = 40_000_000
+
+
+def limit_pillow_pixels(image_module=None) -> None:
+    """Make Pillow refuse pictures past PILLOW_MAX_PIXELS (a process-wide setting: harmless to repeat)."""
+    try:
+        if image_module is None:
+            from PIL import Image as image_module
+        if not image_module.MAX_IMAGE_PIXELS or image_module.MAX_IMAGE_PIXELS > PILLOW_MAX_PIXELS:
+            image_module.MAX_IMAGE_PIXELS = PILLOW_MAX_PIXELS
+    except Exception:
+        pass
+
 logger = logging.getLogger(__name__)
 
 _ICON_CACHE_DIR = USER_DATA_DIR / "icons"
@@ -166,6 +182,7 @@ def _compress_image_to_cache(image_data: bytes, dest_path: Path) -> Path:
             import pillow_avif  # noqa: F401 — registers the AVIF codec in PIL
         except ImportError:
             pass
+        limit_pillow_pixels(Image)
         img = Image.open(io.BytesIO(image_data))
         if img.mode in ("RGBA", "LA", "P"):
             background = Image.new("RGB", img.size, (255, 255, 255))
@@ -347,6 +364,7 @@ def _encode_picture(data: bytes, dest: Path) -> bool:
             import pillow_avif  # noqa: F401 — registers the AVIF codec in PIL
         except ImportError:
             pass
+        limit_pillow_pixels(Image)
         img = Image.open(io.BytesIO(data))
         if img.mode != "RGB":
             img = img.convert("RGB")

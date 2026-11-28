@@ -443,6 +443,29 @@ class CredentialStore:
             return v2
         return data
 
+    def _retire_legacy_files(self) -> None:
+        """Once a session, with the keyring answering: a fallback file an older version wrote under a legacy key
+        (the hardcoded "backup key", derivable from the host and user names alone) is rewritten under the primary
+        key. While the keyring answers, those files are never read - so the migration that runs when they ARE read
+        never ran, and the weakly encrypted copy stayed on disk for whoever copies the data folder."""
+        if getattr(self, "_legacy_checked", False):
+            return
+        self._legacy_checked = True
+        for file_path in (_FALLBACK_PATH, _BACKUP_PATH):
+            if not file_path.exists():
+                continue
+            try:
+                raw, key_type = _try_decrypt_with_multiple_keys(base64.b64decode(file_path.read_bytes()))
+            except Exception:
+                continue            # (unreadable with any key: nothing a copy of it gives away)
+            if key_type != "primary":
+                try:
+                    self._write_fallback_files(raw)
+                    logger.info(f"Credential file under a legacy key re-encrypted under the primary key ({file_path.name})")
+                except Exception as e:
+                    logger.warning(f"Could not re-encrypt the legacy credential file {file_path.name}: {e}")
+                return              # (_write_fallback_files rewrites both copies)
+
     def _load_blob_raw(self) -> dict:
         """Load raw JSON from keyring or fallback files. Returns dict or {}."""
         if self._keyring_available:
@@ -450,6 +473,7 @@ class CredentialStore:
                 import keyring
                 payload = keyring.get_password(_SERVICE, _ACCOUNT)
                 if payload:
+                    self._retire_legacy_files()
                     return json.loads(payload)
             except Exception as e:
                 logger.warning(f"Keyring load failed ({e}), trying fallback")
@@ -640,41 +664,36 @@ class CredentialStore:
     def import_credentials(self, export_string: str) -> bool:
         """Import credentials from encrypted export string.
 
-        Supports v3 (machine-derived key), v2 (legacy static key), and
-        v1 formats for backward compatibility.
+        Only the v3 format: its key comes from this machine's id AND the installation salt the OS protects, so a
+        blob that opens with it was made by this installation. The v2/v1 formats used one fixed key, the same in
+        every copy of SaveSync - anyone could make one, and importing it replaced this PC's provider logins with
+        theirs (the "same machine" check before it compares a machine id the file itself states, and machine ids
+        are not secret). An old export's providers are connected again by hand. The providers imported are kept in
+        ``last_imported_providers``.
         """
-        import hashlib
-
+        self.last_imported_providers = []
         try:
             blob = base64.b64decode(export_string)
 
             marker_v3 = self._EXPORT_VERSION_MARKER
-            if blob[:len(marker_v3)] == marker_v3:
-                # v3 format: machine-derived key
-                encrypted = blob[len(marker_v3):]
-                export_key = self._export_key()
-            else:
-                # Legacy v2/v1: static hardcoded key
-                encrypted = blob
-                export_key = hashlib.sha256(
-                    self._LEGACY_EXPORT_KEY_MATERIAL.encode()
-                ).digest()
-
-            raw = decrypt_data(encrypted, export_key)
+            if blob[:len(marker_v3)] != marker_v3:
+                logger.warning("Credential import refused: an older export format, with a key anyone can make - "
+                               "connect the provider again instead")
+                return False
+            encrypted = blob[len(marker_v3):]
+            raw = decrypt_data(encrypted, self._export_key())
             data = json.loads(raw.decode("utf-8"))
 
-            # v2/v3 export: {"providers": {...}, "version": "..."}
-            if "providers" in data and isinstance(data["providers"], dict):
-                ok = True
-                for pid, creds in data["providers"].items():
-                    if not self.save(pid, creds):
-                        ok = False
-                return ok
-
-            # v1 export: {"provider": ..., "credentials": ..., "version": "1.1"}
-            if not all(k in data for k in ["provider", "credentials", "version"]):
+            # v3 export: {"providers": {...}, "version": "..."}
+            if not ("providers" in data and isinstance(data["providers"], dict)):
                 raise ValueError("Invalid export format")
-            return self.save(data["provider"], data["credentials"])
+            ok = True
+            for pid, creds in data["providers"].items():
+                if self.save(pid, creds):
+                    self.last_imported_providers.append(pid)
+                else:
+                    ok = False
+            return ok
         except Exception as e:
             logger.error(f"Credential import failed: {e}")
             return False

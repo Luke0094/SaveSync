@@ -946,8 +946,14 @@ class SyncOrchestrator(QObject):
             return False
 
         creds = get_credential_store().load_provider(pid)
+        if creds and config.get("sync_credentials"):
+            # Plaintext logins from an old version, left in config.json beside the ones the secure store now holds:
+            # gone, or they would ride along in every export and every copy on the provider.
+            config.set("sync_credentials", {})
+            logger.info("Removed leftover plaintext provider credentials from the settings")
         if not creds:
-            # Legacy migration: move plaintext config creds to secure store
+            # Legacy migration: move plaintext config creds to secure store (this PC's own: an import never sets
+            # them - core.config_transfer._NEVER_CROSSES_MACHINES)
             legacy_creds = config.get("sync_credentials", {})
             if legacy_creds:
                 get_credential_store().save(pid, legacy_creds)
@@ -1814,6 +1820,10 @@ class SyncOrchestrator(QObject):
         import tempfile
         if bm.get_backup(backup_id) is not None:
             return False, "local"
+        from core.backup import is_safe_backup_id
+        if not is_safe_backup_id(backup_id):
+            logger.warning(f"Cloud delete refused: the backup id is not a safe file name ({backup_id!r})")
+            return False, "error"
         base = f"SaveSync/backup/{folder}"
         try:
             rows = list(provider.list_cloud_backups(folder))

@@ -190,13 +190,17 @@ class RenpySave:
 
     def load(self, data: bytes) -> None:
         try:
+            from core.zip_guard import check_archive, read_member
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
                 names = zf.namelist()
                 if "log" not in names:
                     raise RenpyError("no log entry: not a Ren'Py save")
-                self._entries = [(n, zf.read(n)) for n in names]
-        except zipfile.BadZipFile as e:
-            raise RenpyError("not a zip archive") from e
+                # (the same bounds a restore applies: a save from a friend or the cloud that unpacks to gigabytes
+                # is refused, not read into memory)
+                check_archive(zf)
+                self._entries = [(n, read_member(zf, n)) for n in names]
+        except zipfile.BadZipFile as e:       # (UnsafeArchive is one)
+            raise RenpyError(f"not a usable zip archive: {e}") from e
         self._signed = any(n == "signatures" for n, _ in self._entries)
         self._log = dict(self._entries)["log"]
         self._aliases_raw = []

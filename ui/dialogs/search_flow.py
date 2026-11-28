@@ -15,7 +15,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QLineEdit,
                                QMessageBox, QPushButton, QVBoxLayout)
 
@@ -66,6 +66,7 @@ class SearchFlowMixin:
             self._status_lbl.setText(t('add_game.field_required', field=t('add_game.name')))
             self._status_lbl.setStyleSheet(f"color:{palette('error')};")
             return
+        self._offer_manual_check([])         # (a new search: the previous one's offer goes)
 
         # One bg op per card — URL→exe / detect must not race web search.
         # Tier cascades (api→targeted→generic) clear ``_web_search_active``
@@ -134,6 +135,7 @@ class SearchFlowMixin:
         # Reject any name that matches a generic exe stem.
         from core.save_detector import GENERIC_EXE_STEMS as _GENERIC_STEMS
         from core.save_detector import _CONTAINER_DIR_NAMES as _CONTAINER_STEMS
+        from core.save_detector import is_user_profile_dir as _is_profile_dir
         import re as _hint_re
         _exe_path = self._exe_edit.text().strip()
         _folder_name = ""
@@ -141,8 +143,12 @@ class SearchFlowMixin:
             # If game name contains a DLsite product code (RJ/RE/VJ), use it
             # as the folder hint — it's far more precise than folder names.
             _dl_code_match = _hint_re.search(r'(RJ|RE|VJ)(\d{4,10})', game_name, _hint_re.IGNORECASE)
+            from core.save_detector import dlsite_code_near as _dl_code_near
             if _dl_code_match:
                 _folder_name = _dl_code_match.group(0).upper()
+            elif _exe_path and _dl_code_near(_exe_path):
+                # The program's own file name carries the code ("RJ01234567.exe"): the same precise hint.
+                _folder_name = _dl_code_near(_exe_path)
             elif _exe_path:
                 _parent = Path(_exe_path).parent
                 # Walk up from the exe's parent directory, preferring the
@@ -157,10 +163,11 @@ class SearchFlowMixin:
                 while _cur != _cur.parent:
                     _n = _cur.name
                     _nl = _n.lower() if _n else ''
-                    if _nl in _CONTAINER_STEMS:
+                    if _nl in _CONTAINER_STEMS or _is_profile_dir(_cur):
                         # Launcher/OS boundary reached — stop climbing here;
                         # this segment (and anything above it) is never a
-                        # valid search hint.
+                        # valid search hint. A user's own folder is one too:
+                        # its name is the account's, never the game's.
                         break
                     if _n and _nl not in _GENERIC_STEMS:
                         _candidates.append((_n, len(_n)))
@@ -209,25 +216,33 @@ class SearchFlowMixin:
             _log = logging.getLogger(__name__)
             error = None
             result = None
+            walls = []
             try:
+                from core import browser_check
                 from core.game_api import search_game_info_multi
                 # Every relevant title, best first — the handler shows a
                 # picker when more than one distinct title comes back.
-                result = search_game_info_multi(
-                    game_name,
-                    appid if appid else None,
-                    enable_web_fallback=enable_web_fallback,
-                    exe_path=_exe_path,
-                    folder_name=_folder_name,
-                    skip_primary_apis=skip_primary_apis,
-                    enable_targeted_fallback=_use_targeted,
-                    enable_generic_fallback=_use_generic,
-                    skip_api_sources=list(skip_sources) if skip_sources else [],
-                    skip_targeted_sources=list(skip_sources) if skip_sources else [],
-                )
+                # (A page behind an anti-bot check is skipped and noted: the "Verify manually" offer.)
+                with browser_check.session(owner=self) as _bcs:
+                    try:
+                        result = search_game_info_multi(
+                            game_name,
+                            appid if appid else None,
+                            enable_web_fallback=enable_web_fallback,
+                            exe_path=_exe_path,
+                            folder_name=_folder_name,
+                            skip_primary_apis=skip_primary_apis,
+                            enable_targeted_fallback=_use_targeted,
+                            enable_generic_fallback=_use_generic,
+                            skip_api_sources=list(skip_sources) if skip_sources else [],
+                            skip_targeted_sources=list(skip_sources) if skip_sources else [],
+                        )
+                    finally:
+                        walls = list(_bcs.walls)
             except Exception as e:
                 error = e
                 _log.error(f"Web search error: {e}", exc_info=True)
+            self._last_search_walls = walls       # (read by _on_search_finished, after the signal below)
             try:
                 self.search_finished.emit(result, error)
             except RuntimeError:
@@ -260,6 +275,9 @@ class SearchFlowMixin:
             except Exception:
                 pass
             return
+
+        # A page the search met behind an anti-bot check: offered for a manual check, beside the status.
+        self._offer_manual_check(getattr(self, '_last_search_walls', None) or [])
 
         # The worker emits a best-first list of candidates (may be empty);
         # tolerate a single GameInfo/None for any legacy emitter.
@@ -1634,7 +1652,54 @@ class SearchFlowMixin:
         return [u for u in self._result_site_urls(result)
                 if u not in (self._store_urls or [])]
 
-    def _fetch_from_url_input(self):
+    def _offer_manual_check(self, walls: list) -> None:
+        """Beside the search status: "<site> is behind an anti-bot check" and the "Verify manually (30)" button,
+        for the first page the search skipped behind one (*walls*: (site, url) pairs) - gone when its countdown runs
+        out, or with no wall, or with no browser to verify in."""
+        row = getattr(self, "_wall_row", None)
+        from ui.browser_check_prompt import ManualCheckButton, available
+        if not walls or not available():
+            if row is not None:
+                self._wall_btn.stop()
+                row.setVisible(False)
+            return
+        if row is None:
+            status_row = getattr(self, "_status_row", None)
+            if status_row is None:
+                return
+            from PySide6.QtWidgets import QWidget
+            row = QWidget(self)
+            lay = QHBoxLayout(row)
+            lay.setContentsMargins(0, 0, 0, 0)
+            self._wall_lbl = QLabel(row)
+            self._wall_lbl.setStyleSheet(f"color:{palette('warning')};font-size:{scaled(11, self)}px;")
+            self._wall_btn = ManualCheckButton(row)
+            self._wall_btn.requested.connect(self._manual_check_from_search)
+            self._wall_btn.expired.connect(lambda: row.setVisible(False))
+            lay.addWidget(self._wall_lbl)
+            lay.addWidget(self._wall_btn)
+            status_row.insertWidget(1, row)
+            self._wall_row = row
+        # (a game's page rather than a site's search: that one, in the link dialog, would give nothing)
+        import re as _re
+        site, url = next(((s_, u_) for s_, u_ in walls
+                          if not _re.search(r"/search\b|[?&](?:q|s|query|keywords?)=", u_, _re.IGNORECASE)), walls[0])
+        self._wall_url = url
+        self._wall_lbl.setText(t("browser_check.wall_row", site=site))
+        row.setVisible(True)
+        self._wall_btn.start()
+
+    def _manual_check_from_search(self) -> None:
+        """"Verify manually" pressed beside the search status: that page, read through the browser - the link
+        dialog, already approved - and its result taken as a pasted link's is."""
+        row = getattr(self, "_wall_row", None)
+        if row is not None:
+            row.setVisible(False)
+        url = getattr(self, "_wall_url", "")
+        if url:
+            self._fetch_from_url_input(prefill=url, approved=True)
+
+    def _fetch_from_url_input(self, *_args, prefill: str = "", approved: bool = False):
         """Chain-icon entry point: open a small modal asking for the game
         page link, fetch its metadata (the URL is read directly — only VNDB
         and Steam links go through their API, falling back to the direct
@@ -1650,9 +1715,9 @@ class SearchFlowMixin:
         # skip the capture entirely, since it never calls _web_search().
         self._capture_session_initial_image()
         self._search_saw_nothing_new = False          # a new fetch, a clean slate
-        prefill = (self._url_input.text().strip()
+        prefill = (prefill or self._url_input.text().strip()
                    or (self._store_urls[0] if self._store_urls else ""))
-        dlg = _UrlFetchDialog(self, prefill)
+        dlg = _UrlFetchDialog(self, prefill, approved=approved)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.info is not None:
             # A rejected link-fetch candidate must end quietly ("not
             # found"), never start the tier cascade a rejected API
@@ -1684,7 +1749,9 @@ class _UrlFetchDialog(QDialog):
 
     _fetch_done = Signal(object, object)   # (GameInfo|None, Exception|None)
 
-    def __init__(self, parent, prefill: str = ""):
+    def __init__(self, parent, prefill: str = "", approved: bool = False):
+        """*approved*: opened by "Verify manually" for a page a search met behind an anti-bot check - it starts
+        at once, through the browser (core.browser_check)."""
         super().__init__(parent)
         self.info = None   # set to the fetched GameInfo on accept
         self.setWindowTitle(t('add_game.fetch_url_title'))
@@ -1710,6 +1777,11 @@ class _UrlFetchDialog(QDialog):
         lay.addWidget(self._status)
 
         btn_row = QHBoxLayout()
+        # "Verify manually (30)": beside the anti-bot error, gone when its countdown runs out (_on_done)
+        from ui.browser_check_prompt import ManualCheckButton
+        self._manual_btn = ManualCheckButton(self)
+        self._manual_btn.requested.connect(lambda: self._start(approved=True))
+        btn_row.addWidget(self._manual_btn)
         btn_row.addStretch()
         cancel_btn = QPushButton(t('common.cancel'))
         cancel_btn.setMinimumWidth(scaled(90, self))
@@ -1721,26 +1793,42 @@ class _UrlFetchDialog(QDialog):
         btn_row.addWidget(self._fetch_btn)
         lay.addLayout(btn_row)
 
-        self._fetch_btn.clicked.connect(self._start)
-        self._edit.returnPressed.connect(self._start)
+        self._fetch_btn.clicked.connect(lambda: self._start())
+        self._edit.returnPressed.connect(lambda: self._start())
         self._fetch_done.connect(self._on_done)
         self._panel_size = finalize_adaptive_dialog_size(
             self, min_w=440, min_h=200)
+        if approved and prefill:
+            QTimer.singleShot(0, lambda: self._start(approved=True))
 
-    def _start(self):
+    def reject(self):
+        """Cancel or ✕: a check waiting in the browser ends too - its window closed, nothing left waiting."""
+        s = getattr(self, "_bc_session", None)
+        if s is not None:
+            from core import browser_check
+            browser_check.abort(s)
+        super().reject()
+
+    def _start(self, approved: bool = False):
         url = self._edit.text().strip()
         if not url:
             return
+        self._manual_btn.stop()
         self._fetch_btn.setEnabled(False)
         self._edit.setEnabled(False)
-        self._status.setText(t('add_game.searching'))
+        self._status.setText(t('browser_check.verifying') if approved else t('add_game.searching'))
         self._status.setStyleSheet("")  # restore #dialog_status
 
-        def _bg(url=url):
+        def _bg(url=url, approved=approved):
+            from core import browser_check
             from core.game_api import fetch_info_from_url
             info = error = None
             try:
-                info = fetch_info_from_url(url)
+                # Approved ("Verify manually"): a page behind an anti-bot check goes through the browser, the user
+                # guided through it; otherwise it is skipped as before and the button offered (_on_done).
+                with browser_check.session(approved=approved, owner=self) as _bcs:
+                    self._bc_session = _bcs          # (Cancel / closing this ends its wait: reject)
+                    info = fetch_info_from_url(url)
             except Exception as e:
                 logger.debug(f"Link fetch failed for {url!r}: {e}")
                 error = e
@@ -1760,7 +1848,12 @@ class _UrlFetchDialog(QDialog):
             self.accept()
             return
         if isinstance(error, UrlFetchError) and error.kind == 'blocked':
-            msg = t('add_game.fetch_url_blocked', code=error.status or '?')
+            from ui.browser_check_prompt import available
+            if available():
+                msg = t('add_game.fetch_url_blocked_verify', code=error.status or '?')
+                self._manual_btn.start()     # (again after a check that did not get through: a fresh 30 s)
+            else:
+                msg = t('add_game.fetch_url_blocked', code=error.status or '?')
         elif error is not None:
             msg = t('add_game.fetch_url_net_error')
             if getattr(error, 'status', 0):

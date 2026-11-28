@@ -23,8 +23,9 @@ _NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
 def _rclone_path() -> Optional[str]:
-    """Find rclone binary in PATH."""
-    return shutil.which("rclone")
+    """Find rclone binary in PATH (never the current folder: see core.which_trusted)."""
+    from core import which_trusted
+    return which_trusted("rclone")
 
 
 class RcloneProvider(SyncProvider):

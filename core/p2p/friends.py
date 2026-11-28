@@ -1582,12 +1582,10 @@ class FriendStore:
 
     # file ---------------------------------------------------------------
     def _encode(self, raw: bytes) -> bytes:
-        try:
-            key = self._key_fn()
-        except Exception:
-            logger.warning("P2P friends: no key to encrypt the friend list with; "
-                           "it is kept as plain text", exc_info=True)
-            return raw
+        # No key, no file: the list holds this PC's identity key and every friend's. Written as plain text on a
+        # passing failure (the OS key store not answering for a moment) it stayed that way; not saved, it is saved
+        # at the next change or exit, once the key is there again (save() keeps it marked dirty).
+        key = self._key_fn()
         from core.credentials import encrypt_data
         return _FILE_MAGIC + encrypt_data(raw, key)
 

@@ -66,9 +66,11 @@ def _same_game(exe_a: str, exe_b: str) -> bool:
 def pending_entries() -> list[dict]:
     """History entries still pending, pruning those whose exe has since
     been added to the library (nothing left to recover) - or whose game has: the other half of an
-    Unreal game that was added by its first half is the same game, not a new one. Two entries of
+    Unreal game that was added by its first half is the same game, not a new one - and those the
+    monitor would no longer announce (core.monitor.never_announced). Two entries of
     one game collapse into the newest. The pruned list is written back so the history stays clean."""
     from core.exe_stems import in_unreal_install, unreal_install_roots
+    from core.monitor import never_announced
     config = get_config()
     raw = [h for h in config.get("unknown_game_history", [])
            if isinstance(h, dict) and h.get("exe")]
@@ -79,6 +81,9 @@ def pending_entries() -> list[dict]:
         exe = h["exe"]
         # a program the library owns - as a game's main one or as another version on its card - is not unknown
         if lib.knows_exe(exe) or (roots and in_unreal_install(exe, roots)):
+            continue
+        # a program that is not a game after all - noticed before a rule said so (a browser's crash helper...)
+        if never_announced(exe):
             continue
         if any(_same_game(exe, kept["exe"]) for kept in alive):
             continue

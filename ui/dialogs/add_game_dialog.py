@@ -25,7 +25,7 @@ from ui.helpers import (ElidedCheckBox, apply_adaptive_dialog_size,
                         display_scale, finalize_adaptive_dialog_size,
                         hook_dialog_geometry_save, load_pixmap_any, lock_min_size,
                         mediate_panel_scroll, mediate_page_scroll,
-                        open_in_file_manager, restore_dialog_geometry,
+                        open_in_file_manager, open_web_page, restore_dialog_geometry,
                         save_dialog_geometry, scaled, scaled_for_screen,
                         thumbnail_pixmap, viewer_pixmap)
 from ui.modal_helpers import question_window_modal, warning_window_modal
@@ -436,10 +436,15 @@ class AddGameDialog(SearchFlowMixin, QDialog):
     pictures_detached = Signal(object)
     # generation, {(from folder, to folder): covered} - the saves of a picked version compared off the GUI thread
     _switch_checked = Signal(int, object)
+    # game id: the card of a game that is not installed was saved beside its saves (see _save_archived_card)
+    archived_saved = Signal(str)
 
     def __init__(self, name: str = "", exe_path: str = "",
-                 entry: Optional[GameEntry] = None, parent=None):
+                 entry: Optional[GameEntry] = None, parent=None, archived=None):
         super().__init__(parent)
+        # A game that is not installed (core.archive_games.ArchivedGame): the dialog edits its card beside its
+        # saves, and Save writes that and nothing else - see _save_archived_card.
+        self._archived = archived
         self._detect_worker: Optional[DetectWorker] = None
         self._detection_in_progress = False
         self._cancel_event = threading.Event()
@@ -464,6 +469,10 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         # (new or existing) on Save, so Cancel discards any additions/removals.
         self._exe_versions: dict[str, str] = dict(
             (entry.exe_path_versions or {}) if entry else {})
+        # Versions typed in the version chip: {exe path: version} ("" while no exe is set), staged like
+        # everything else here - Save writes them (_staged_version_overrides), Cancel drops them.
+        self._version_overrides: dict[str, str] = dict(
+            (getattr(entry, "version_overrides", None) or {}) if entry else {})
         # Versions marked 🔀 in the version menu: (exe path, label), each made
         # into a library card of its own on Save — like the dict above, nothing
         # is done until then.
@@ -525,7 +534,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._reviews: list[dict] = [dict(r) for r in
                                      (getattr(entry, "reviews", None) or [])]
 
-        self.setWindowTitle(t("add_game.title") if not entry else t("library.edit"))
+        self.setWindowTitle(t("library.archived_card_title") if archived is not None
+                            else t("add_game.title") if not entry else t("library.edit"))
         # Native HWND paints COLOR_WINDOW (often white) before QSS — seed the
         # palette so the first mapped frame matches the theme background.
         self._apply_window_chrome()
@@ -816,6 +826,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         # only saw again while editing the tags is not approved by that.
         self._launch_targets_at_open = {
             (x or "").strip().casefold() for x in (entry.exe_path, entry.appid) if x}
+        self._version_overrides = dict(getattr(entry, "version_overrides", None) or {})
         self._exe_edit.blockSignals(True)
         self._name_edit.setText(self._clean_tag(entry.name))
         from core.resolvers import is_launcher_url as _is_lurl_edit
@@ -1121,15 +1132,15 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._engine_edit.textChanged.connect(self._fit_engine_width)
         self._engine_edit.textEdited.connect(self._on_engine_edited)
         self._fit_engine_width()
-        # Read-only, derived from whatever's currently in the exe field —
-        # just the version token itself (not the title), so switching which
-        # exe is primary (Browse/Overwrite) says which version that is
-        # without having to read the raw path. Same chip look as Engine
-        # (read-only is the only difference) — updated in _on_exe_changed.
+        # The version of the exe currently in the exe field — just the version
+        # token itself (not the title), so switching which exe is primary
+        # (Browse/Overwrite) says which version that is without having to read
+        # the raw path. Read off the folders and the exe's name, and editable
+        # like Engine beside it: what the user types is kept for THAT exe
+        # (self._version_overrides) and wins over the one read; emptied, the
+        # one read comes back. Updated in _on_exe_changed.
         self._exe_version_lbl = QLineEdit()
-        self._exe_version_lbl.setReadOnly(True)
-        self._exe_version_lbl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._exe_version_lbl.setCursor(Qt.CursorShape.ArrowCursor)
+        self._exe_version_lbl.setMaxLength(80)
         self._exe_version_lbl.setFixedHeight(scaled(22, self, min_px=20))
         self._exe_version_lbl.setSizePolicy(
             QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
@@ -1143,9 +1154,13 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             f"QLineEdit{{background:{palette('bg_elevated')};color:{palette('text')};"
             f"border:1px solid {palette('border_hover')};border-radius:4px;"
             f"padding:1px 8px;font-size:{scaled(11, self)}px;font-weight:600;}}"
+            f"QLineEdit:focus{{border-color:{palette('accent')};}}"
         )
+        self._exe_version_lbl.setPlaceholderText(t('add_game.version_placeholder'))
         self._exe_version_lbl.setToolTip(t('add_game.exe_version_tooltip'))
-        self._exe_version_lbl.setVisible(False)
+        self._exe_version_lbl.textChanged.connect(self._fit_exe_version_width)
+        self._exe_version_lbl.textEdited.connect(self._on_version_edited)
+        self._exe_version_lbl.editingFinished.connect(self._on_version_edit_finished)
         exe_lbl_row = QHBoxLayout()
         exe_lbl_row.setContentsMargins(0, 0, 0, 0)
         exe_lbl_row.setSpacing(8)
@@ -1729,6 +1744,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         status_row.addWidget(self._status_lbl, 1)
         status_row.addWidget(self._search_progress)
         layout.addLayout(status_row)
+        self._status_row = status_row       # (the "Verify manually" offer goes beside the status: search_flow)
         yield
 
         sep3 = QFrame(); sep3.setFrameShape(QFrame.Shape.HLine)
@@ -2730,9 +2746,10 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._exe_versions[path] = derive_exe_version_label(path)
         self._refresh_exe_version_controls()
 
-    @staticmethod
-    def _exe_version_display_label(path: str, stored_label: str) -> str:
-        """The actual VERSION token for *path* ("v2.70b"), not the stored
+    def _exe_version_display_label(self, path: str, stored_label: str) -> str:
+        """The version typed for *path* in the version chip, when there is one
+        (see _on_version_edited) - the chip and its menu row never disagree.
+        Else the actual VERSION token for *path* ("v2.70b"), not the stored
         label — confirmed the stored one is frequently just the exe's own
         immediate parent folder name (derive_exe_version_label only ever
         checked ONE level up), which for a release nested one folder
@@ -2745,8 +2762,9 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         the game's own name is already redundant with the dialog it's
         sitting in. Falls back to the stored label only when nothing
         genuinely reads as a version anywhere near the exe at all."""
+        from core.library import manual_version
         from core.save_detector import find_version_near
-        return find_version_near(path) or stored_label
+        return manual_version(self._version_overrides, path) or find_version_near(path) or stored_label
 
     def _show_exe_version_menu(self):
         """▾ picker: every tracked version, one per row, primary checked —
@@ -3030,6 +3048,10 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         for path, _label in self._exe_splits:
             try:
                 new = build_split_entry(path, primary, source_entry.save_paths)
+                from core.library import manual_version
+                typed = manual_version(self._version_overrides, path)
+                if typed:
+                    new.version_overrides = {path: typed}       # (the version typed for it goes with it)
                 new.computed_folder_name = lib.unique_folder_name(
                     new.computed_folder_name, new.id)
                 lib.add_game(new)
@@ -3457,16 +3479,73 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         OUTER folder, not the one right next to the exe) applies here too;
         see find_version_near's own docstring.
         """
-        if not hasattr(self, '_exe_version_lbl'):
+        if not hasattr(self, '_exe_version_lbl') or not hasattr(self, '_exe_edit'):
             return
+        from core.library import manual_version
         exe_path = self._exe_edit.text().strip()
-        version = ""
-        if exe_path:
-            from core.save_detector import find_version_near
-            version = find_version_near(exe_path)
-        self._exe_version_lbl.setText(version)
-        self._exe_version_lbl.setVisible(bool(version))
+        detected = self._detected_version(exe_path)
+        # (one typed for this exe; else one typed before any exe was set, which goes to the exe on Save)
+        typed = manual_version(self._version_overrides, exe_path) or (
+            manual_version(self._version_overrides, "") if exe_path else "")
+        if not self._exe_version_lbl.hasFocus():
+            self._exe_version_lbl.setText(typed or detected)
+            self._exe_version_lbl.setCursorPosition(0)
+        # Always shown, also with no version at all: that is when one is typed by hand.
+        self._exe_version_lbl.setVisible(True)
+        self._set_version_tooltip(typed, detected)
         self._fit_exe_version_width()
+
+    @staticmethod
+    def _detected_version(exe_path: str) -> str:
+        """The version read off the folders and the exe's name, "" for none (or no exe)."""
+        if not exe_path:
+            return ""
+        from core.save_detector import find_version_near
+        return find_version_near(exe_path)
+
+    def _set_version_tooltip(self, typed: str, detected: str) -> None:
+        tip = t('add_game.exe_version_tooltip')
+        if typed and detected and typed != detected:
+            tip += "\n" + t('add_game.version_detected_hint', version=detected)
+        self._exe_version_lbl.setToolTip(tip)
+
+    def _on_version_edited(self, text: str) -> None:
+        """Typed in the version chip: kept for the exe in the field now - a version the folders already
+        carry, or nothing, is not kept (the one read stays, and follows a renamed folder)."""
+        from core.library import _program_key
+        exe_path = self._exe_edit.text().strip()
+        # (with an exe set, one typed before it - which the chip was showing for it - is replaced too:
+        # cleared or corrected here, it must not come back on Save)
+        drop = {_program_key(exe_path), ""}
+        self._version_overrides = {
+            p: v for p, v in self._version_overrides.items() if _program_key(p) not in drop}
+        typed = (text or "").strip()
+        detected = self._detected_version(exe_path)
+        if typed and typed != detected:
+            self._version_overrides[exe_path] = typed
+        self._set_version_tooltip(typed, detected)
+
+    def _on_version_edit_finished(self) -> None:
+        """Left the chip: emptied, it shows the version read again (or the placeholder, with none)."""
+        if not self._exe_version_lbl.text().strip():
+            self._exe_version_lbl.setText(self._detected_version(self._exe_edit.text().strip()))
+        self._exe_version_lbl.setCursorPosition(0)
+
+    def _staged_version_overrides(self, exe: str) -> dict:
+        """What Save writes to GameEntry.version_overrides for a game whose exe is *exe*: one typed before any exe
+        was set goes to it, and only the programs the game still tracks keep theirs (a version removed or
+        split off takes its own along - see _create_split_entries)."""
+        from core.library import _program_key, manual_version
+        staged = dict(self._version_overrides)
+        exe = (exe or "").strip()
+        if exe:
+            pending = manual_version(staged, "")
+            if pending and not manual_version(staged, exe) and pending != self._detected_version(exe):
+                staged[exe] = pending
+        keep = {_program_key(exe)} if exe else {""}
+        keep |= {_program_key(p) for p in self._exe_versions}
+        return {p: v.strip() for p, v in staged.items()
+                if isinstance(v, str) and v.strip() and _program_key(p) in keep}
 
     def _sync_exe_add_btn_label(self, exe_path: str):
         """Plain Browse vs "+"/track-another-version, and the ▾/⭐/🗑 version
@@ -3521,7 +3600,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._engine_edit.setPlaceholderText(t("common.unknown"))
         self._engine_edit.setToolTip(t("add_game.engine_tooltip"))
         if hasattr(self, "_exe_version_lbl"):
-            self._exe_version_lbl.setToolTip(t("add_game.exe_version_tooltip"))
+            self._exe_version_lbl.setPlaceholderText(t("add_game.version_placeholder"))
+            self._update_exe_version_label()
         # Empty field → width tracks Unknown/Sconosciuto; filled → engine name.
         self._fit_engine_width()
 
@@ -3580,7 +3660,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         if not hasattr(self, "_exe_version_lbl"):
             return
         fm = self._exe_version_lbl.fontMetrics()
-        text = self._exe_version_lbl.text() or "v0"
+        # (empty: the placeholder that invites one is what shows)
+        text = self._exe_version_lbl.text() or self._exe_version_lbl.placeholderText() or "v0"
         text_w = max(fm.horizontalAdvance(text), fm.boundingRect(text).width())
         # Same chrome allowance as _apply_engine_width; a lower floor since a
         # bare version token ("v2") is shorter than any engine name.
@@ -5126,7 +5207,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             lbl_btn.setFlat(True)
             lbl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             lbl_btn.setObjectName("url_chip_link")
-            lbl_btn.clicked.connect(lambda _, u=url: __import__('webbrowser').open(u))
+            # (a web page only: the link came off a scraped page or an imported configuration - see open_web_page)
+            lbl_btn.clicked.connect(lambda _, u=url: open_web_page(u))
             lbl_btn.setToolTip(url)
 
             rm_btn = QPushButton("✕")
@@ -5527,6 +5609,10 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             pass
 
 
+        if self._archived is not None and self._editing_entry:
+            self._save_archived_card(name, exe, appid)
+            return
+
         if self._editing_entry:
             entry = self._editing_entry
             old_exe = entry.exe_path or ""
@@ -5641,6 +5727,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             entry.category = self._category_combo.currentData() or ""
             entry.tags = list(self._tags)
             entry.languages = list(self._languages)
+            entry.version_overrides = self._staged_version_overrides(entry.exe_path or "")
             entry.developer  = self._developer_edit.text().strip()
             entry.release_year = self._year_edit.text().strip()
             entry.store_url  = ', '.join(self._store_urls)
@@ -5840,6 +5927,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
                 category=self._category_combo.currentData() or "",
                 tags=list(self._tags),
                 languages=list(self._languages),
+                version_overrides=self._staged_version_overrides(exe or ""),
                 appid=appid,
                 developer=self._developer_edit.text().strip(),
                 release_year=self._year_edit.text().strip(),
@@ -5921,6 +6009,56 @@ class AddGameDialog(SearchFlowMixin, QDialog):
 
         self._approve_own_launch_targets(entry)
         self._detach_pictures(entry)
+        self.accept()
+
+    def _save_archived_card(self, name: str, exe: str, appid: str) -> None:
+        """Save for a game that is not installed (the Library's Not installed view): what the form says becomes
+        that game's card beside its saves (core.archive_games) - that game's file, and nothing else. Not the
+        library, which does not hold the game, and none of an edit's follow-ups that only a library game has:
+        no saves carried to a new install, no backup folder renamed, no cards merged. Adding it to the library
+        is the card's own button."""
+        import copy as _copy
+        from core import archive_games
+        entry = _copy.deepcopy(self._editing_entry)
+        if name and name != entry.name:
+            for n in (entry.name, name):
+                if n and n not in entry.name_history:
+                    entry.name_history.append(n)
+            entry.name = name               # (its backup folder stays: the saves are filed there)
+        entry.exe_path = exe
+        entry.exe_path_versions = {p: lbl for p, lbl in self._exe_versions.items()
+                                   if not exe or p.casefold() != exe.casefold()}
+        all_paths, excluded = self._get_all_and_excluded_paths()
+        entry.save_paths = list(all_paths)
+        entry.excluded_save_paths = [p for p in all_paths if p in excluded]
+        entry.description = self._desc_edit.toPlainText().strip()
+        entry.category = self._category_combo.currentData() or ""
+        entry.tags = list(self._tags)
+        entry.languages = list(self._languages)
+        entry.version_overrides = self._staged_version_overrides(exe or "")
+        entry.developer = self._developer_edit.text().strip()
+        entry.release_year = self._year_edit.text().strip()
+        entry.store_url = ', '.join(self._store_urls)
+        entry.engine = self._engine_value()
+        entry.reviews = [dict(r) for r in self._reviews]
+        _fp = getattr(self, '_enrichment_source_fingerprint', {}) or {}
+        if _fp.get('source'):
+            entry.info_source = _fp['source']
+        if appid:
+            entry.appid = appid
+        entry.auto_backup_enabled = self._auto_backup_cb.isChecked()
+        entry.backup_interval_sec = self._backup_interval_spin.value() * 60
+        icon = self._ensure_cached_icon(self._image_path, entry.exe_path, entry.name, entry.id,
+                                        entry.computed_folder_name)
+        if icon:
+            entry.icon_path = icon
+        archive_games.save_archived(self._archived, entry)
+        # The picture kept is the one on the card; the folders a web search made under other names go.
+        _own = _ICON_CACHE_DIR / get_install_folder_name(
+            entry.exe_path or "", entry.name, entry.id, entry.computed_folder_name)
+        self._prune_stale_icon_dirs(Path(entry.icon_path).parent if entry.icon_path else _own, _own)
+        logger.info(f"Card of the not installed game {entry.name!r} saved beside its saves")
+        self.archived_saved.emit(entry.id)
         self.accept()
 
     def _approve_own_launch_targets(self, entry) -> None:

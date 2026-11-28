@@ -197,11 +197,49 @@ def _tell_no_file_manager(target) -> None:
         logger.debug("Could not show the no-file-manager notice", exc_info=True)
 
 
+def open_web_page(url) -> bool:
+    """Open *url* in the browser - when it is a web page (http/https) and nothing else. True when it was opened.
+
+    The addresses SaveSync opens come from elsewhere: scraped store and wiki pages, an imported or synced
+    configuration, a release feed. On Windows webbrowser hands anything that is not a web address to the shell as
+    it is - file:, a share ("\\\\host@SSL\\dav\\x.hta"), search-ms:, Windows' own ms- handlers - which opens, or
+    runs, whatever is there."""
+    u = str(url or "").strip()
+    if not u.lower().startswith(("http://", "https://")) or any(ord(c) < 32 for c in u):
+        if u:
+            logger.warning(f"Not opening {u!r}: not a web page")  # i18n-ignore (log text)
+        return False
+    import webbrowser
+    webbrowser.open(u)
+    return True
+
+
+def windows_explorer() -> str:
+    """Explorer by its full path in the Windows folder. A bare "explorer" is looked up the way CreateProcess looks
+    up any name - the program's own folder and the current one come BEFORE the Windows folder - so a file called
+    explorer.exe sitting next to SaveSync (a Downloads folder) would have been the one started."""
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    exe = os.path.join(root, "explorer.exe")
+    return exe if os.path.isfile(exe) else "explorer.exe"
+
+
 def open_in_file_manager(target) -> None:
-    """Open a folder (or a file's location) in the system file manager."""
+    """Open a FOLDER in the system file manager - never a file.
+
+    Given a file, its folder is shown with the file selected (reveal_in_file_manager). Handing a file to the shell
+    (os.startfile, xdg-open, open) OPENS it with its program - and for a received "Save.exe", a .lnk or an .hta that
+    is running it: an "Open folder" button must not be a "run this" button. A path that is not there is opened as
+    the folder it would be in, when that one is."""
     try:
+        p = Path(str(target))
+        if not p.is_dir():
+            if p.exists():
+                reveal_in_file_manager(p)
+                return
+            if p.parent != p and p.parent.is_dir():
+                target = p.parent
         if platform.system() == "Windows":
-            os.startfile(str(target))
+            os.startfile(str(target))       # (a folder: Explorer opens it)
             return
         if platform.system() == "Darwin":
             subprocess.Popen(["open", str(target)])
@@ -227,14 +265,21 @@ def reveal_in_file_manager(path) -> None:
     On Windows that is ``explorer /select,"<path>"`` - the path in quotes inside ONE command line.
     Handed over as a list item (``["explorer", "/select," + path]``) the whole argument is quoted
     instead, which Explorer cannot read when the path has a space or a comma in it: it gives up and
-    opens the user's Documents folder, whatever was asked for. Elsewhere the folder is opened (most
-    file managers cannot select)."""
+    opens the user's Documents folder, whatever was asked for. On macOS Finder selects it (open -R);
+    elsewhere the folder is opened (most file managers cannot select). Never the file itself: see
+    open_in_file_manager."""
     try:
         target = Path(path)
         if platform.system() == "Windows":
-            subprocess.Popen(f'explorer /select,"{target}"')
+            subprocess.Popen(f'"{windows_explorer()}" /select,"{target}"')
             return
-        open_in_file_manager(target.parent if target.is_file() else target)
+        if platform.system() == "Darwin":
+            subprocess.Popen(["open", "-R", str(target)])
+            return
+        if target.is_dir():
+            open_in_file_manager(target)
+        elif target.parent.is_dir():
+            open_in_file_manager(target.parent)
     except Exception as e:
         logger.warning(f"Could not show '{path}': {e}")
 
@@ -1190,6 +1235,8 @@ def load_pixmap_any(path: str) -> QPixmap:
         except ImportError:
             pass
         from PIL import Image as _PILImage
+        from ui.image_cache import limit_pillow_pixels
+        limit_pillow_pixels(_PILImage)
         pil_img = _PILImage.open(path)
         if pil_img.mode != "RGBA":
             pil_img = pil_img.convert("RGBA")
@@ -2846,6 +2893,8 @@ def pixmap_from_bytes(data: bytes) -> QPixmap:
     try:
         from PIL import Image as _PILImage
         import io as _io
+        from ui.image_cache import limit_pillow_pixels
+        limit_pillow_pixels(_PILImage)
         if data[:12][4:8] == b"ftyp" and b"avif" in data[:32]:
             try:
                 import pillow_avif  # noqa: F401

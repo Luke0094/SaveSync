@@ -63,11 +63,7 @@ class UrlFetchError(Exception):
 # Strong anti-bot interstitial markers. Only checked near the top of the
 # page (title/head area) so a game page that merely MENTIONS a captcha in
 # its body text never false-positives.
-_PROTECTION_RE = re.compile(
-    r"(just a moment|cf-chl|attention required|checking your browser"
-    r"|ddos-guard|verify you are human|are you a robot)",
-    re.IGNORECASE,
-)
+from core.browser_check import WALL_RE as _PROTECTION_RE     # (one rule: the one the browser check uses)
 
 
 def fetch_info_from_url(url: str) -> Optional[GameInfo]:
@@ -252,9 +248,24 @@ def search_game_info_multi(game_name: str, appid: Optional[str] = None,
     primary_clean = _clean_game_name(primary) or primary
     secondary: list[str] = []
 
+    # The user folders on the program's path (C:\Users\<account>, /home/<account>): their names are the
+    # account's, usually a person's, and are never sent - not as a hint, and not as the title of a game that was
+    # named after one before the folder walks learned to stop there (core.save_detector.is_user_profile_dir).
+    _account_names: set = set()
+    if exe_path:
+        try:
+            from core.save_detector import is_user_profile_dir
+            _account_names = {p.name.casefold() for p in Path(exe_path).parents
+                              if p.name and is_user_profile_dir(p)}
+        except Exception:
+            _account_names = set()
+
     for raw in [folder_name, Path(exe_path).stem if exe_path else ""]:
         term = raw.strip() if raw else ""
         if not term or term == primary:
+            continue
+        if term.casefold() in _account_names:
+            logger.debug("Skipping a user folder's name as secondary hint")
             continue
         # Filter out generic exe stems — they provide no useful search signal
         if term.lower() in _GENERIC_EXE_STEMS:
@@ -273,12 +284,23 @@ def search_game_info_multi(game_name: str, appid: Optional[str] = None,
             if t and t not in secondary and t != primary:
                 secondary.append(t)
 
+    # A DLsite code in the program's file name, as a hint of its own: the DLsite step goes straight to the
+    # product page with one, but reads a code only when it stands apart - "RJ01234567_SomeGame.exe" glues it
+    # to the title with "_", and the code was never seen.
+    try:
+        from core.save_detector import dlsite_code_near
+        _exe_code = dlsite_code_near(exe_path) if exe_path else ""
+    except Exception:
+        _exe_code = ""
+    if _exe_code and _exe_code not in secondary and _exe_code != primary:
+        secondary.append(_exe_code)
+
     # ── Early-exit: generic exe name check ───────────────────────────────────
     # If the primary name (after cleaning) is exactly a generic exe stem,
     # replace it with the first non-generic secondary hint (folder name, exe
     # stem) so all downstream search and scoring work naturally.
     _check_name = re.sub(r'[\[\]\(\)\{\}]', '', primary).strip().lower()
-    _is_generic = _check_name in _GENERIC_EXE_STEMS
+    _is_generic = _check_name in _GENERIC_EXE_STEMS or _check_name.casefold() in _account_names
     if _is_generic:
         logger.info(
             f"Primary name {primary!r} resolves to generic stem {_check_name!r}"

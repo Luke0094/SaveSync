@@ -17,6 +17,7 @@ never asked about. The answers stay on this PC: they are a machine-specific
 setting, so an imported file cannot carry approvals with it.
 """
 import re
+import sys
 
 from core.zip_guard import NEVER_RESTORED_EXTENSIONS, suffix_of
 
@@ -43,6 +44,50 @@ _SCRIPT_SUFFIXES = frozenset({
 _SHORTCUT_SUFFIXES = frozenset({
     ".lnk", ".url", ".website", ".desktop", ".appref-ms", ".scf",
 })
+# Opened by a program that runs what is inside, or that mounts / connects / reconfigures something: not a game
+# started by its own program the way a page or a ROM is.
+_RISKY_OPEN_SUFFIXES = frozenset({
+    ".pyz", ".pyzw", ".jnlp", ".rdp", ".theme", ".themepack", ".deskthemepack",
+    ".iso", ".img", ".vhd", ".vhdx", ".diagcab", ".gadget", ".xbap", ".mht", ".mhtml",
+    ".doc", ".dot", ".xls", ".xlsb", ".xlt", ".xla", ".ppt", ".pot", ".pps", ".wll",
+    ".pl", ".rb", ".ps1xml", ".psc1", ".msh", ".msh1", ".msh2", ".mshxml", ".job", ".ins", ".isp",
+})
+
+
+def _is_absolute(target: str) -> bool:
+    from pathlib import PurePosixPath, PureWindowsPath
+    return PureWindowsPath(target).is_absolute() or PurePosixPath(target).is_absolute()
+
+
+def is_unc_path(path) -> bool:
+    """A path on another computer, told from its spelling alone - nothing on disk is touched: a UNC share in any of
+    the forms Windows reads as one ("\\\\host\\share", "//host/share", the mixed "\\/host" and "/\\host",
+    "\\\\?\\UNC\\host\\share") and the device namespace ("\\\\.\\"). "\\\\?\\C:\\..." is a local long path and is
+    not one.
+
+    Merely asking whether such a path exists makes Windows sign in to that computer with the user's credentials
+    (an NTLM hash anyone listening there can take away), so a path that arrived from elsewhere - an imported
+    configuration, a synced card - is checked with this BEFORE any file call."""
+    s = str(path or "").strip().replace("/", "\\")
+    if not s.startswith("\\\\"):
+        return False
+    low = s.lower()
+    return not (low.startswith("\\\\?\\") and not low.startswith("\\\\?\\unc\\"))
+
+
+def is_remote_path(path) -> bool:
+    """is_unc_path, or - on Windows - a drive letter mapped to a network share: a program there is not on this
+    PC, whatever letter it is reached by."""
+    if is_unc_path(path):
+        return True
+    s = str(path or "").strip()
+    if sys.platform != "win32" or len(s) < 2 or s[1] != ":" or not s[0].isalpha():
+        return False
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetDriveTypeW(s[:2] + "\\") == 4      # DRIVE_REMOTE
+    except Exception:
+        return False
 
 
 def looks_like_link(target: str) -> bool:
@@ -70,16 +115,20 @@ def launch_concern(target: str) -> str:
         if scheme in KNOWN_LAUNCHER_SCHEMES or scheme.startswith("ms-xbl-"):
             return ""       # (ms-xbl-<title>: an Xbox / Game Pass game's own link)
         return "link"
-    if t.startswith(("\\\\", "//")):
+    if is_remote_path(t):   # (every spelling of a share, and a drive letter mapped to one)
         return "network"
     suffix = suffix_of(t)
     if suffix in _SCRIPT_SUFFIXES:
         return "script"
     if suffix in _SHORTCUT_SUFFIXES:
         return "shortcut"
+    if not _is_absolute(t):
+        # A bare name ("calc", "12345", "C:game.exe") is looked up the way a shell looks up a command - the current
+        # folder and the PATH - so what starts is not the file a game's card points at.
+        return "program"
     if suffix in _PROGRAM_SUFFIXES:
         return ""
-    if suffix in NEVER_RESTORED_EXTENSIONS:
+    if suffix in NEVER_RESTORED_EXTENSIONS or suffix in _RISKY_OPEN_SUFFIXES:
         return "program"
     return ""               # a file opened by its own program (a page, a ROM)
 

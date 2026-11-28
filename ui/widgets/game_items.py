@@ -860,6 +860,8 @@ class _GameItemMixin:
             tree.clear_drag_hover()
 
     def mouseMoveEvent(self, event):
+        if getattr(self, "_archived", False):
+            return          # not installed: not a library game, so no folder to file it into
         if not (event.buttons() & Qt.MouseButton.LeftButton) or not getattr(self, '_drag_start', None):
             return
         if not self._dragging:
@@ -949,7 +951,8 @@ class _GameItemMixin:
             if isinstance(widget_under, FolderRow):
                 lib = get_library()
                 entry = lib.get_by_id(game_id)
-                if entry:
+                from ui.widgets.library_folders import NOT_INSTALLED
+                if entry and widget_under._path != NOT_INSTALLED:     # (a view, not a folder to file into)
                     path = widget_under._path
                     entry.category = "" if path == "__all__" else path
                     lib.update_game(entry)
@@ -968,6 +971,16 @@ class _GameItemMixin:
             f"QMenu::item{{padding:5px 14px;border-radius:4px;font-size:{scaled(11, self)}px;}}"
             f"QMenu::item:selected{{background:{palette('accent')};color:{palette('accent_text')};}}"
         )
+        if getattr(self, "_archived", False):
+            # Not installed: its card can be edited, the game put back, or its archive deleted - the rest is a
+            # library game's.
+            menu.addAction(t("library.edit"), lambda: self.detail_requested.emit(self._entry.id))
+            menu.addAction(t("overlay.add_to_library"),
+                           lambda: self.add_to_library_requested.emit(self._entry.id))
+            menu.addSeparator()
+            menu.addAction(t("library.delete_archived"),
+                           lambda: self.remove_requested.emit(self._entry.id))
+            return menu
         menu.addAction(t('library.details'),         lambda: self.detail_requested.emit(self._entry.id))
         menu.addAction(t("library.backup_now"),  lambda: self.backup_requested.emit(self._entry.id))
         menu.addAction(t("sync.sync_now"),       lambda: self.sync_requested.emit(self._entry.id))
@@ -1265,6 +1278,7 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
     detail_requested = Signal(str)
     review_provisional_requested = Signal(str)
     cheats_requested = Signal(str)
+    add_to_library_requested = Signal(str)    # a not installed game's card (see set_archived)
 
     def __init__(self, entry: GameEntry, parent=None):
         super().__init__(parent)
@@ -1816,21 +1830,45 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
         shows beside Engine - the version token alone ("v1.2.3"), and nothing when the folders name
         none. The name takes the room the version leaves; a version too long for its share moves
         back and forth while the card is hovered (see MarqueeLabel)."""
-        from core.save_detector import find_version_near
+        from core.library import game_version
         # _clean_tag_display heals a name still stored with HTML entities
         # ("N&amp;R") for display, without rewriting the stored value.
         disp = _clean_tag_display(self._entry.name)
-        version = find_version_near(self._entry.exe_path) if self._entry.exe_path else ""
+        if getattr(self, "_archived", False):
+            version = getattr(self, "_archived_version", "")     # (see set_archived)
+        else:
+            version = game_version(self._entry)                   # (the one typed by hand first)
         row_w = max(40, getattr(self, "_cw", _CARD_W0) - scaled(20, self))     # (the box's margins)
         self._version_lbl.fit(version, int(row_w * 0.42))
         # (the name takes what the version leaves; too long, it ends in "..." and moves on hover)
         self._name_lbl.setText(disp)
         self._name_lbl.setToolTip(disp)
 
+    def set_archived(self, version: str = "") -> None:
+        """A game that is not installed (the Library's Not installed view, core.archive_games): the same card -
+        cover, title and version, playtime, rating - with "Add to library" where Play is, and none of what only
+        a library game has: no backup, no sync. The ⋯ menu edits its card, adds it, or deletes its archive.
+        *version*: read off the archive (core.archive_games.version_for) - its program is usually not on this
+        disk any more, so the card cannot find it the way a library card does."""
+        self._archived = True
+        self._archived_version = version or ""
+        self._launch_btn.setText(t("overlay.add_to_library"))
+        self._launch_btn.clicked.disconnect()
+        self._launch_btn.clicked.connect(lambda: self.add_to_library_requested.emit(self._entry.id))
+        for w in (self._backup_btn, self._sync_card_btn):
+            w.setVisible(False)
+        self._apply_title()
+        self._apply_status()
+
     def _apply_status(self):
         """(Re)compute the sync-status label's text + palette-derived styles
         from the current entry. Used at build, on refresh(entry) and on a
         theme switch so the badge colour always matches state AND theme."""
+        if getattr(self, "_archived", False):
+            text = f"📦  {t('library.status_not_installed')}"
+            style = f"color:{palette('text_muted')};font-size:{scaled(10, self)}px;font-weight:500;background:transparent;"
+            self._status_lbl.set_texts(text, style, text, style)
+            return
         status = _display_sync_status(
             self._entry, playing=bool(getattr(self, "_is_playing", False)))
         # The scaled size, not a literal one. The NORMAL text below
@@ -1900,7 +1938,8 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
         self._apply_card_style()
 
     def update_locale(self):
-        self._launch_btn.setText(t("buttons.play"))
+        self._launch_btn.setText(t("overlay.add_to_library") if getattr(self, "_archived", False)
+                                 else t("buttons.play"))
         self._backup_btn.setToolTip(t("library.backup_now"))
         self._sync_card_btn.setToolTip(t("sync.sync_now"))
         self._playing_badge.setText(f"▶ {t('library.playing').upper()}")
@@ -1920,6 +1959,7 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
     detail_requested = Signal(str)
     review_provisional_requested = Signal(str)
     cheats_requested = Signal(str)
+    add_to_library_requested = Signal(str)    # a not installed game's row (see set_archived)
 
     def __init__(self, entry: GameEntry, parent=None):
         super().__init__(parent)
@@ -1955,6 +1995,10 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
         self._folder_dot = QLabel("●")
         self._folder_dot.setFixedWidth(scaled(14, self))
         self._folder_dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # (its room is kept when a game has no folder: every row's title starts at the same x)
+        _dot_sp = self._folder_dot.sizePolicy()
+        _dot_sp.setRetainSizeWhenHidden(True)
+        self._folder_dot.setSizePolicy(_dot_sp)
         self._update_folder_dot()
         row.addWidget(self._folder_dot)
 
@@ -1962,24 +2006,47 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
         info = QVBoxLayout()
         info.setSpacing(3)
         # Name + rating on one line: the score belongs to the title, not to
-        # the playtime/meta row underneath.
+        # the playtime/meta row underneath. The name and, right beside it, the
+        # version of the exe the game runs from (what the card shows) sit in a
+        # title zone as wide in every row (_fit_title_zone), and the stars come
+        # after it - one column, row under row, however long each name is: a
+        # name too long for the zone is cut and moves while the row is hovered,
+        # it no longer pushes its stars out of line.
         name_row = QHBoxLayout()
         name_row.setSpacing(8)
         name_row.setContentsMargins(0, 0, 0, 0)
+        self._title_zone = QWidget()
+        self._title_zone.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        zone = QHBoxLayout(self._title_zone)
+        zone.setContentsMargins(0, 0, 0, 0)
+        zone.setSpacing(scaled(6, self))
         self._name_lbl = MarqueeLabel(pad=0, flexible=True)
         self._name_lbl.setObjectName("game_name")
         self._name_lbl.setText(_clean_tag_display(self._entry.name))
         self._name_lbl.setToolTip(_clean_tag_display(self._entry.name))
+        self._version_lbl = MarqueeLabel(pad=scaled(4, self))
+        self._version_lbl.setObjectName("game_row_version")
+        self._version_lbl.setToolTip(t("add_game.exe_version_tooltip"))
+        self._version_lbl.setVisible(False)
+        zone.addWidget(self._name_lbl, 0)
+        zone.addWidget(self._version_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        zone.addStretch(1)
         # A bare QLabel compresses to a sliver at narrow widths, so list rows
         # became a wall of buttons with the title gone — the "list view cut
         # off" report. Keep a readable floor: the page then H-scrolls instead
         # of crushing the row.
-        lock_min_size(self._name_lbl, w=scaled(220, self, min_px=180))
-        name_row.addWidget(self._name_lbl, 0)
+        self._title_zone.setMinimumWidth(scaled(220, self, min_px=180))
+        self._title_zone.setFixedHeight(max(self._name_lbl.sizeHint().height(), scaled(18, self)))
+        name_row.addWidget(self._title_zone, 0)
         self._rating = StarRating(self._entry.average_rating(),
                                   star_size=10, font_size=11)
+        self._rating.setFixedWidth(self._rating.column_width())     # (any score: the next column stays put too)
         name_row.addWidget(self._rating, 0)
         name_row.addStretch(1)
+        self._row_version = ""
+        self._status_col_w = 0
+        from core.library import game_version
+        self._apply_version(game_version(self._entry))
 
         meta = QHBoxLayout()
         meta.setSpacing(12)
@@ -2054,17 +2121,103 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
                       policy_h=QSizePolicy.Policy.Fixed,
                       policy_v=QSizePolicy.Policy.Fixed)
         more_btn.clicked.connect(lambda: self._show_context_menu(more_btn))
+        self._more_btn = more_btn
 
         for b in (self._launch_btn, self._backup_btn, self._sync_btn, more_btn):
             row.addWidget(b)
 
+    def set_archived(self, version: str = "") -> None:
+        """A game that is not installed (see GameCard.set_archived): the same row - title, rating, playtime,
+        last played - with an "Add to library" button where the play icon is, and no backup, sync or last
+        synced. The ⋯ menu edits its card, adds it, or deletes its archive. *version*: beside the name, as on a
+        library row."""
+        self._archived = True
+        self._archived_version = version or ""
+        btn = self._launch_btn
+        btn.clicked.disconnect()
+        btn.clicked.connect(lambda: self.add_to_library_requested.emit(self._entry.id))
+        btn.setObjectName("primary_btn")        # a text button now, not the round play icon
+        btn.setText(t("overlay.add_to_library"))
+        btn.setToolTip("")
+        _rh = btn.height() or scaled(28, self)
+        btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        btn.setMinimumSize(0, _rh)
+        btn.setMaximumSize(16777215, _rh)
+        btn.style().unpolish(btn)
+        btn.style().polish(btn)
+        for w in (self._backup_btn, self._sync_btn, self._synced_lbl):
+            w.setVisible(False)
+        self._apply_status()
+        self._apply_version(self._archived_version)
+
     def enterEvent(self, event):
         super().enterEvent(event)
         self._name_lbl.set_hover(True)          # (moves only if it does not fit)
+        self._version_lbl.set_hover(True)
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
         self._name_lbl.set_hover(False)
+        self._version_lbl.set_hover(False)
+
+    # ── the title zone: name + version, as wide in every row ─────────────────
+
+    def _apply_version(self, version: str) -> None:
+        """Show *version* beside the name (nothing when there is none) and lay the title zone out again."""
+        self._row_version = version or ""
+        zone_w = self._title_zone.width() if self._title_zone.width() > 0 else scaled(300, self)
+        self._version_lbl.fit(self._row_version, int(zone_w * 0.42))
+        self._fit_title_zone()
+
+    def _status_column_width(self) -> int:
+        """The widest the status label can be in this language (its min-width otherwise): the room kept for
+        it is the same in every row, whatever each row's own status says."""
+        if not self._status_col_w:
+            from PySide6.QtGui import QFont, QFontMetrics
+            font = QFont(self._status_lbl.font())
+            font.setPixelSize(scaled(11, self))
+            font.setWeight(QFont.Weight.DemiBold)
+            fm = QFontMetrics(font)
+            texts = [f"{icon} {t(f'library.status_{k}')}" for k, icon in STATUS_ICONS.items()]
+            texts.append(f"📦 {t('library.status_not_installed')}")
+            self._status_col_w = max([90] + [fm.horizontalAdvance(x) for x in texts]) + 4
+        return self._status_col_w
+
+    def _fit_title_zone(self) -> None:
+        """The title zone's width, worked out from the row's width and the room the rest of a row can take -
+        the same sum in every row of the list (the widest status in this language, the "playing" badge as if
+        shown), so the stars after it line up row under row. Never narrower than its floor (the page then
+        scrolls sideways) nor wider than about half the row (the stars stay near the names)."""
+        lay = self.layout()
+        w = self.width()
+        if lay is None or w <= 0 or not hasattr(self, "_more_btn"):
+            return
+        sp = lay.spacing()
+        m = lay.contentsMargins()
+        # (contentsRect: inside the frame's own style-sheet padding and border, which the layout's margins leave out)
+        inner = self.contentsRect().width() - m.left() - m.right()
+        left = self._thumb.width() + sp + self._folder_dot.width() + sp
+        right = self._status_column_width() + sp
+        # (room kept for the game being played; measured with its style sheet on - a widget never shown is not
+        # polished yet, and without its padding and font it measured narrower than it shows)
+        self._playing_badge.ensurePolished()
+        right += self._playing_badge.sizeHint().width() + sp
+        for b in (self._launch_btn, self._backup_btn, self._sync_btn, self._more_btn):
+            if not b.isHidden():
+                b.ensurePolished()
+                right += max(b.width(), b.sizeHint().width()) + sp
+        avail = inner - left - right - self._rating.width() - 8 - 6     # (the name row's spacing, and some slack)
+        floor = scaled(220, self, min_px=180)
+        zone_w = max(floor, min(avail, int(w * 0.55)))
+        if self._title_zone.width() != zone_w or self._title_zone.minimumWidth() != zone_w:
+            self._title_zone.setFixedWidth(zone_w)
+        if self._row_version:
+            self._version_lbl.fit(self._row_version, int(zone_w * 0.42))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self._fit_title_zone()
 
     def _update_folder_dot(self):
         cat = self._entry.category
@@ -2084,6 +2237,12 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
     def _apply_status(self):
         """(Re)compute the status label's text + palette-derived colour from
         the current entry (state + theme dependent)."""
+        if getattr(self, "_archived", False):
+            self._status_lbl.setText(f"📦 {t('library.status_not_installed')}")
+            self._status_lbl.setStyleSheet(
+                f"color:{palette('text_muted')};font-size:{scaled(11, self)}px;font-weight:600;"
+                "min-width:90px;background:transparent;")
+            return
         status = _display_sync_status(
             self._entry, playing=bool(getattr(self, "_is_playing", False)))
         self._status_lbl.setText(f"{STATUS_ICONS.get(status,'?')} {t(f'library.status_{status}')}")
@@ -2121,6 +2280,9 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
         self._rating.set_value(entry.average_rating())
         self._apply_status()
         self._update_folder_dot()
+        from core.library import game_version
+        self._apply_version(getattr(self, "_archived_version", "") if getattr(self, "_archived", False)
+                            else game_version(entry))
 
     def refresh_styles(self):
         # Thumb, playing badge, play button, name and meta labels are all
@@ -2134,6 +2296,12 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
         self._update_folder_dot()
 
     def update_locale(self):
+        self._status_col_w = 0
+        self._version_lbl.setToolTip(t("add_game.exe_version_tooltip"))
+        if getattr(self, "_archived", False):
+            self._launch_btn.setText(t("overlay.add_to_library"))
+            self.refresh(self._entry)
+            return
         # Icon button: the glyph is locale-independent, only the tooltip moves.
         self._launch_btn.setToolTip(t("buttons.play").lstrip("▶").strip())
         self._backup_btn.setToolTip(t("library.backup_now"))

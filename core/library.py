@@ -191,6 +191,34 @@ def install_folder_of(exe_path: str):
         return None
 
 
+def _program_key(path: str) -> str:
+    import os as _os
+    p = (path or "").strip()
+    return _os.path.normcase(_os.path.normpath(p)) if p else ""
+
+
+def manual_version(overrides, exe_path: str = "") -> str:
+    """The version typed by hand for *exe_path* in *overrides* (GameEntry.version_overrides), or ""."""
+    want = _program_key(exe_path)
+    for path, version in (overrides or {}).items():
+        if _program_key(path) == want and str(version or "").strip():
+            return str(version).strip()
+    return ""
+
+
+def game_version(entry, exe_path: str = None) -> str:
+    """The version a game shows for *exe_path* (its own program when None): the one typed by hand for that program,
+    else the one its folders or the exe's name carry (core.save_detector.find_version_near), else ""."""
+    exe = getattr(entry, "exe_path", "") if exe_path is None else exe_path
+    typed = manual_version(getattr(entry, "version_overrides", None), exe or "")
+    if typed:
+        return typed
+    if not exe:
+        return ""
+    from core.save_detector import find_version_near
+    return find_version_near(exe)
+
+
 def derive_exe_version_label(path: str) -> str:
     """A short label for an exe *path* — the install folder's name with
     release noise stripped but the version kept, e.g. "Some Title v1.2.3"
@@ -219,6 +247,12 @@ def derive_exe_version_label(path: str) -> str:
         token = extract_version_token(raw)
         if token and _re.search(r"[-_]", token):
             label = label.replace(_re.sub(r"[-_]", " ", token), token)
+        if not token:
+            # The folder names no version, the program's file name may ("SomeGame_v1.1.exe"): two versions kept
+            # in one folder are then told apart by it.
+            exe_token = extract_version_token(Path(path).stem)
+            if exe_token:
+                label = f"{label} {exe_token}".strip()
         return label
     except Exception:
         return raw
@@ -720,8 +754,13 @@ class GameEntry:
     description: str = ""                   # user notes / game description
     tags: list[str] = field(default_factory=list)  # user-defined tags
     # Languages the game supports, as English names (see normalize_languages).
-    # Filled by a web search; read-only in the add/edit panel.
+    # Filled by a web search, or added and removed by hand in the add/edit panel.
     languages: list[str] = field(default_factory=list)
+    # The version typed by hand in the add/edit panel, for the program it was typed for: {exe path: version}
+    # ("" for a game with no program). It wins over the one read off the folders and the exe's name - which
+    # finds nothing, or the wrong thing, for some releases. Per program, not per game: another install of the
+    # game (another PC, another version kept) shows its own. See game_version.
+    version_overrides: dict = field(default_factory=dict)
     # Game metadata
     developer: str = ""                     # developer / team name
     release_year: str = ""                  # e.g. "2024" or "2024-03-15"
@@ -1561,7 +1600,15 @@ class LibraryManager(QObject):
         with self._lock:
             if gid not in self._games:
                 return
+            gone = copy.deepcopy(self._games[gid])
             del self._games[gid]
+        # The game leaves the library, not the archive: its card stays beside its saves, as it was at this
+        # moment, with this machine marked as no longer having it (core.archive_games).
+        try:
+            from core.archive_games import store_entry
+            store_entry(gone, installed=False)
+        except Exception:
+            logger.debug(f"Game card of {gone.name!r} not kept on removal", exc_info=True)
         self._save()
         self.game_removed.emit(gid)
 

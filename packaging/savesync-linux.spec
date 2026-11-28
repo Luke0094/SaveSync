@@ -238,6 +238,22 @@ if {$_sentinel ne ""} {
         }
     }
 
+    # Running - but another version (or one from before .savesync.version: 1.5.3 and earlier) is left to Python,
+    # which asks about it when this one is newer (instance_handoff.py). The sentinel is that copy's: left alone.
+    set _left_to_python 0
+    if {$_already_running} {
+        set _running_version ""
+        catch {
+            set _vfh [open [file join [file dirname $_sentinel] ".savesync.version"] r]
+            set _running_version [string trim [read $_vfh]]
+            close $_vfh
+        }
+        if {$_running_version ne "@APP_VERSION@"} {
+            set _already_running 0
+            set _left_to_python 1
+        }
+    }
+
     if {$_already_running} {
         package require Tk
         wm withdraw .
@@ -276,14 +292,20 @@ if {$_sentinel ne ""} {
 
     # Ours now. The handle stays open for the life of the process so the
     # pid inside always belongs to something alive.
-    catch {
-        file mkdir [file dirname $_sentinel]
-        set ::_savesync_sentinel_fh [open $_sentinel w]
-        puts $::_savesync_sentinel_fh [pid]
-        flush $::_savesync_sentinel_fh
+    if {!$_left_to_python} {
+        catch {
+            file mkdir [file dirname $_sentinel]
+            set ::_savesync_sentinel_fh [open $_sentinel w]
+            puts $::_savesync_sentinel_fh [pid]
+            flush $::_savesync_sentinel_fh
+        }
     }
 }
 """
+# (the version the Tcl check compares with the running copy's .savesync.version - not format(): braces everywhere)
+import re as _re
+_ver_match = _re.search(r'APP_VERSION\s*=\s*["\']([^"\']+)', (ROOT / 'core' / 'constants.py').read_text(encoding='utf-8'))
+_single_instance_tcl = _single_instance_tcl.replace("@APP_VERSION@", _ver_match.group(1) if _ver_match else "0.0.0")
 
 
 # ── The splash: animated, and sized for the display it lands on ─────────
