@@ -196,11 +196,23 @@ _DEFAULTS: dict[str, Any] = {
     "suppressed_ingame_notifs": {},    # {game_id: [...]}: in-game notification suppression
     "scan_auto_accept_games": {},      # {game_id: ...}: auto-accept the save scan at exit
     "last_cloud_config_hash": None,    # fingerprint of last imported cloud config
+    # {other PC's machine id: {title, casefolded: fingerprint of its entry}}: the titles of its library that this one
+    # does not have, as of the last time its configuration was taken in. They are never added here
+    # (core.config_sync.import_library), so without this every later file from that PC would look new again and be
+    # imported again; the fingerprint brings one back as news when that PC changes what it says of it.
+    "config_sync_not_here": {},
+    # {game id: {"machine": name, "machine_id": id, "fields": {field: the other PC's value}, "kept": {field: hash}}}:
+    # a game in both libraries whose details differ - the card says "values not in sync" until the player picks
+    # (core.config_sync.pending_details). "kept": the other PC's values the player chose not to take, not asked again.
+    "config_sync_details": {},
     "last_cloud_config_import": None,  # ISO datetime of last cloud config import
     "suppress_cloud_config_prompt": False,  # user chose "never ask" for cloud config
     "library_sort": "date_added",           # sort criterion for library page
     "library_sort_direction": "",           # "asc"/"desc" — empty = use criterion's natural default
-    "library_folders": [],                  # [{name: str, color: str}, ...] user-defined folders
+    "library_folders": [],                  # [{name: str, color: str, id, mtime, children}, ...] user-defined folders
+    # {folder id: when it was deleted}: travels with the folders, so a deletion reaches the other PC too
+    # (core.folder_tree)
+    "library_folders_deleted": {},
     # Folder tree vs tag/engine filter panes in the library sidebar (QSplitter sizes).
     "library_filter_splitter": [300, 200],
     # Unknown-game detections history — its OWN list, deliberately separate
@@ -315,6 +327,13 @@ _VALIDATION_RULES: dict[str, Callable] = {
     "update_check_interval_sec": lambda x: isinstance(x, (int, float)) and x >= 0,
     "suppress_cloud_config_prompt": lambda x: isinstance(x, bool),
     "last_cloud_config_hash": lambda x: x is None or isinstance(x, str),
+    "config_sync_details": lambda x: isinstance(x, dict) and all(
+        isinstance(k, str) and isinstance(v, dict) for k, v in x.items()),
+    "config_sync_not_here": lambda x: isinstance(x, dict) and all(
+        isinstance(k, str) and (
+            (isinstance(v, dict) and all(isinstance(n, str) and isinstance(s, str) for n, s in v.items()))
+            or (isinstance(v, list) and all(isinstance(n, str) for n in v)))      # (the first shape: titles only)
+        for k, v in x.items()),
     "last_cloud_config_import": lambda x: x is None or isinstance(x, str),
     # Library page. The sort criterion is open-ended on purpose — a new one
     # added later must not reset every user's choice on upgrade — but the
@@ -324,6 +343,8 @@ _VALIDATION_RULES: dict[str, Callable] = {
     "library_folders": lambda x: isinstance(x, list) and all(
         isinstance(f, dict) and isinstance(f.get("name", ""), str)
         for f in x),
+    "library_folders_deleted": lambda x: isinstance(x, dict) and all(
+        isinstance(k, str) and isinstance(v, (int, float)) for k, v in x.items()),
     # Path lists and hint lists: iterated as strings everywhere they are read.
     "save_folder_hints": lambda x: isinstance(x, list) and all(
         isinstance(p, str) for p in x),

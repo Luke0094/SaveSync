@@ -30,23 +30,51 @@ def message_box_window_modal(
     buttons,
     default_button: QMessageBox.StandardButton | None = None,
     button_texts: dict | None = None,
-    checkbox=None,
 ):
     """QMessageBox with custom button texts, only parent window modal.
 
     Standard buttons (Yes/No/Cancel/Close) are automatically translated
     via the i18n dictionary unless explicitly overridden by *button_texts*.
-    *checkbox*: a QCheckBox shown under the text (QMessageBox.setCheckBox);
-    the caller reads its state after the box has closed.
     """
+    return _exec_message_box(parent, icon, title, text, buttons, default_button, button_texts)[0]
+
+
+def message_box_with_checkbox_window_modal(
+    parent,
+    icon: QMessageBox.Icon,
+    title: str,
+    text: str,
+    checkbox_text: str,
+    buttons,
+    checked: bool = False,
+    default_button: QMessageBox.StandardButton | None = None,
+    button_texts: dict | None = None,
+) -> tuple:
+    """message_box_window_modal with a check box under the text: ``(reply, ticked)``."""
+    return _exec_message_box(parent, icon, title, text, buttons, default_button, button_texts,
+                             checkbox_text=checkbox_text, checked=checked)
+
+
+def _exec_message_box(parent, icon, title, text, buttons, default_button=None, button_texts=None,
+                      checkbox_text: str | None = None, checked: bool = False) -> tuple:
+    """Build, show and answer the box: ``(reply, ticked)`` - *ticked* is False with no check box.
+
+    The check box is read HERE, while *msg* is still referenced. The box is owned by its Python wrapper, so it is
+    deleted the moment this returns, and the check box (QMessageBox.setCheckBox gives it to the box) goes with it:
+    read by the caller afterwards it raised "Internal C++ object already deleted" - and in a slot with no console
+    that is silence, the action after the question simply not done ("Remove" from the library did nothing)."""
     msg = QMessageBox(parent)
     msg.setWindowModality(Qt.WindowModality.WindowModal)
     msg.setIcon(icon)
     msg.setWindowTitle(title)
     msg.setText(text)
     msg.setStandardButtons(buttons)
-    if checkbox is not None:
-        msg.setCheckBox(checkbox)
+    box = None
+    if checkbox_text is not None:
+        from PySide6.QtWidgets import QCheckBox
+        box = QCheckBox(checkbox_text)
+        box.setChecked(checked)
+        msg.setCheckBox(box)
     if default_button is not None:
         msg.setDefaultButton(default_button)
     # Merge caller overrides on top of automatic translations
@@ -61,7 +89,8 @@ def message_box_window_modal(
     # panel): there, a plain exec() showed the box for a moment and then left
     # it under the panel.
     from ui.helpers import exec_over_pinned
-    return exec_over_pinned(msg, parent)
+    reply = exec_over_pinned(msg, parent)
+    return reply, (box.isChecked() if box is not None else False)
 
 
 def question_window_modal(
@@ -89,14 +118,10 @@ def question_with_checkbox_window_modal(
     button_texts: dict | None = None,
 ):
     """question_window_modal with a check box under the text: ``(reply, ticked)``."""
-    from PySide6.QtWidgets import QCheckBox
-    box = QCheckBox(checkbox_text)
-    box.setChecked(checked)
-    reply = message_box_window_modal(
-        parent, QMessageBox.Icon.Question, title, text, buttons, default_button, button_texts,
-        checkbox=box,
+    return message_box_with_checkbox_window_modal(
+        parent, QMessageBox.Icon.Question, title, text, checkbox_text, buttons,
+        checked=checked, default_button=default_button, button_texts=button_texts,
     )
-    return reply, box.isChecked()
 
 
 def warning_window_modal(parent, title: str, text: str):

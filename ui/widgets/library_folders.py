@@ -27,6 +27,38 @@ from ui.widgets.search_inputs import GhostClearableLineEdit, _SuggestPopup
 # The sidebar row of the games whose saves are archived but that are not in the library (core.archive_games):
 # a view, not a folder - nothing is filed into it, moved into it or made under it.
 NOT_INSTALLED = "__not_installed__"
+# "All games": the games of the library and the Not installed ones in one list, so a title is searched and filtered
+# once, wherever it is. "__all__" stays the library's own view - shown as "Installed", the one the page opens on.
+ALL_GAMES = "__all_games__"
+# Views, not folders: nothing is made under them, dragged or renamed.
+VIEW_PATHS = (NOT_INSTALLED, ALL_GAMES)
+
+
+def _save_folders(folders: list) -> None:
+    """Every edit of the folders made here is written through core.folder_tree.save_folders: each folder keeps an id
+    and the time of its last change, a deleted one leaves a mark - what the other PC needs to take the same change
+    (a rename, a move, a deletion) instead of guessing it."""
+    from core.folder_tree import save_folders
+    save_folders(folders)
+
+
+def _move_archived_folder(old_path: str, new_path: str) -> None:
+    """The Not installed games filed in a folder follow it when it is renamed, moved or deleted (core.archive_games:
+    their folder is on their card beside the saves, not in a library entry)."""
+    try:
+        from core.archive_games import move_archived_folder
+        move_archived_folder(old_path, new_path)
+    except Exception:
+        logging.getLogger(__name__).debug("Not installed games not moved with their folder", exc_info=True)
+
+
+def drop_target(path: str):
+    """Where a game or a folder dropped on the sidebar row *path* goes: that folder, or out of every folder for
+    "Installed" ("__all__"). A view (All games, Not installed) is no place to drop into: None. Where the card was
+    dragged from makes no difference."""
+    if not path or path in VIEW_PATHS:
+        return None
+    return path
 
 logger = logging.getLogger(__name__)
 
@@ -604,8 +636,8 @@ class FolderRow(QFrame, ThemedMixin):
         self._add_btn.setObjectName("folder_row_add")
         self._add_btn.setFixedSize(scaled(18, self), scaled(18, self))
         self._add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        # On "Tutti i giochi" the + creates a ROOT folder (same convenience
-        # as the bottom "new folder" button); on folders, a subfolder.
+        # On "Installed" ("__all__") the + creates a ROOT folder (same
+        # convenience as the bottom "new folder" button); on folders, a subfolder.
         self._add_btn.setToolTip(t("library.new_folder") if self._path == "__all__"
                                  else t("library.add_subfolder"))
         self._add_btn.clicked.connect(lambda: self.add_sub.emit(self._path))
@@ -616,7 +648,7 @@ class FolderRow(QFrame, ThemedMixin):
         self._apply_style()
 
     def enterEvent(self, event):
-        self._add_btn.setVisible(self._path != NOT_INSTALLED)    # (a view: nothing is made under it)
+        self._add_btn.setVisible(self._path not in VIEW_PATHS)    # (a view: nothing is made under it)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
@@ -657,7 +689,7 @@ class FolderRow(QFrame, ThemedMixin):
             tree.clear_drag_hover()
 
     def mouseMoveEvent(self, event):
-        if self._path in ("__all__", NOT_INSTALLED):
+        if self._path == "__all__" or self._path in VIEW_PATHS:
             return
         if not (event.buttons() & Qt.MouseButton.LeftButton) or not getattr(self, '_drag_start', None):
             return
@@ -732,10 +764,10 @@ class FolderRow(QFrame, ThemedMixin):
         widget_under = QApplication.widgetAt(global_pos)
         while widget_under:
             if isinstance(widget_under, FolderRow) and widget_under is not self:
-                target_path = widget_under._path
+                target_path = drop_target(widget_under._path) or ""
                 break
             widget_under = widget_under.parentWidget()
-        if not target_path or target_path in (src_path, NOT_INSTALLED):
+        if not target_path or target_path == src_path:
             return
         # Don't allow moving into own subtree
         if target_path.startswith(src_path + "/"):
@@ -773,7 +805,7 @@ class FolderRow(QFrame, ThemedMixin):
                         dest = f.setdefault("children", [])
                         break
             dest.append(node)
-        get_config().set("library_folders", folders)
+        _save_folders(folders)
         # Update game categories
         new_base = f"{target_path}/{src_name}" if target_path != "__all__" else src_name
         lib = get_library()
@@ -781,6 +813,7 @@ class FolderRow(QFrame, ThemedMixin):
             if game.category == src_path or game.category.startswith(src_path + "/"):
                 game.category = new_base + game.category[len(src_path):]
                 lib.update_game(game)
+        _move_archived_folder(src_path, new_base)       # (the Not installed games filed there follow too)
         # Rebuild sidebar
         tree = self.parentWidget()
         while tree and not isinstance(tree, FolderTree):
@@ -1142,17 +1175,28 @@ class FolderTree(QFrame, ThemedMixin):
                 w.deleteLater()
         self._rows.clear()
 
-        # "All games" row — its + creates a ROOT folder ("__all__" is
-        # normalized to "" inside _add_folder)
-        all_row = FolderRow("__all__", t("library.all_folders"), "accent", 0)
+        # The order: All games, Installed, Not installed - the page opens on Installed (see _selected_path).
+        # "All games": the installed and the Not installed ones in one list - a title is searched, and filtered
+        # by its chips, once, wherever it is (see LibraryPage).
+        everything_row = FolderRow(ALL_GAMES, t("library.all_folders"), "accent", 0, icon="🗂")
+        everything_row.setToolTip(t("library.all_games_tooltip"))
+        everything_row.clicked.connect(self._on_row_clicked)
+        everything_row.set_selected(self._selected_path == ALL_GAMES)
+        self._layout.addWidget(everything_row)
+        self._rows.append(everything_row)
+
+        # "Installed": the library's own games, the view the page opens on — its + creates a ROOT folder
+        # ("__all__" is normalized to "" inside _add_folder)
+        all_row = FolderRow("__all__", t("library.installed"), "accent", 0)
+        all_row.setToolTip(t("library.installed_tooltip"))
         all_row.clicked.connect(self._on_row_clicked)
         all_row.add_sub.connect(self._add_folder)
         all_row.set_selected(self._selected_path == "__all__")
         self._layout.addWidget(all_row)
         self._rows.append(all_row)
 
-        # "Not installed": the games whose saves are archived but that are not in the library - they are
-        # shown here only, never counted with the library's own (see LibraryPage).
+        # "Not installed": the games whose saves are archived but that are not in the library - shown here, and
+        # beside the installed ones in "All games"; never counted with the library's own (see LibraryPage).
         ni_row = FolderRow(NOT_INSTALLED, t("library.not_installed"), "text_muted", 0, icon="📦")
         ni_row.setToolTip(t("library.not_installed_tooltip"))
         ni_row.clicked.connect(self._on_row_clicked)
@@ -1160,10 +1204,18 @@ class FolderTree(QFrame, ThemedMixin):
         self._layout.addWidget(ni_row)
         self._rows.append(ni_row)
 
-        # Build from config
+        # Build from config - the folders given their ids first (core.folder_tree.ensure_ids): drawn here, they can
+        # be edited, and an edit must find the id each folder already has
+        try:
+            from core.folder_tree import ensure_ids
+            ensure_ids()
+        except Exception:
+            logging.getLogger(__name__).debug("folder ids not written", exc_info=True)
         folders = get_config().get("library_folders", [])
         _ensure_children_field(folders)
-        for path, color_key, depth in _flatten_folders(folders):
+        # (what was drawn: the Library page compares it with the configuration to tell a change made elsewhere)
+        self._built_folders = _flatten_folders(folders)
+        for path, color_key, depth in self._built_folders:
             name = path.split("/")[-1]
             row = FolderRow(path, name, color_key, depth)
             row.clicked.connect(self._on_row_clicked)
@@ -1238,7 +1290,7 @@ class FolderTree(QFrame, ThemedMixin):
             row_rect = row.rect()
             hit = (row_global.x() <= global_pos.x() <= row_global.x() + row_rect.width()
                    and row_global.y() <= global_pos.y() <= row_global.y() + row_rect.height())
-            row.set_drag_hover(hit and row._path != NOT_INSTALLED)     # (not a place to drop into)
+            row.set_drag_hover(hit and drop_target(row._path) is not None)     # (a view: no place to drop into)
 
     def clear_drag_hover(self):
         """Remove all drag hover highlights."""
@@ -1430,14 +1482,14 @@ class FolderTree(QFrame, ThemedMixin):
         folders = get_config().get("library_folders", [])
         _ensure_children_field(folders)
         if _add_folder_to_tree(folders, parent_path, name, color_key):
-            get_config().set("library_folders", folders)
+            _save_folders(folders)
             self.rebuild()
 
     def contextMenuEvent(self, event):
         # Find which row was right-clicked
         for row in self._rows:
             if row.geometry().contains(event.pos()):
-                if row._path == NOT_INSTALLED:
+                if row._path in VIEW_PATHS:
                     return                  # a view: nothing to rename, colour or delete
                 if row._path == "__all__":
                     # All-games row: just the root "new folder" shortcut
@@ -1506,7 +1558,7 @@ class FolderTree(QFrame, ThemedMixin):
             if f["name"] == parts[-1]:
                 f["name"] = new_name
                 break
-        get_config().set("library_folders", folders)
+        _save_folders(folders)
         # Update games that were in this folder
         new_path = "/".join(parts[:-1] + [new_name]) if len(parts) > 1 else new_name
         lib = get_library()
@@ -1514,6 +1566,7 @@ class FolderTree(QFrame, ThemedMixin):
             if game.category == path or game.category.startswith(path + "/"):
                 game.category = new_path + game.category[len(path):]
                 lib.update_game(game)
+        _move_archived_folder(path, new_path)           # (the Not installed games filed there follow too)
         self.rebuild()
 
     def _change_color(self, path: str, color_key: str):
@@ -1530,7 +1583,7 @@ class FolderTree(QFrame, ThemedMixin):
             if f["name"] == parts[-1]:
                 f["color"] = color_key
                 break
-        get_config().set("library_folders", folders)
+        _save_folders(folders)
         self.rebuild()
 
     def _delete_folder(self, path: str):
@@ -1544,13 +1597,14 @@ class FolderTree(QFrame, ThemedMixin):
         folders = get_config().get("library_folders", [])
         _ensure_children_field(folders)
         _remove_folder_from_tree(folders, path)
-        get_config().set("library_folders", folders)
+        _save_folders(folders)
         # Clear category for games in this folder
         lib = get_library()
         for game in lib.all_games():
             if game.category == path or game.category.startswith(path + "/"):
                 game.category = ""
                 lib.update_game(game)
+        _move_archived_folder(path, "")                 # (the Not installed games filed there come out too)
         if self._selected_path == path:
             self._selected_path = "__all__"
             self.folder_selected.emit("__all__")

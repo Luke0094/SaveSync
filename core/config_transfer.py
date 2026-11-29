@@ -38,6 +38,10 @@ _MACHINE_SPECIFIC_KEYS = frozenset({
     "config_separate_tag",
     "config_push_signature",
     "config_push_games",
+    # The other PCs' titles this library does not have, as last taken in (core.config_sync): about THIS library.
+    "config_sync_not_here",
+    # The details of this library's games that differ from another PC's, and what the player kept (core.config_sync).
+    "config_sync_details",
     # Per-machine schedule stamps — each install tracks its own last run. Every
     # one of them belongs here: a stamp that can be imported (or restored from
     # a snapshot, see restore_config_snapshot) resets that machine's schedule
@@ -266,6 +270,8 @@ def preview_import(parsed: dict) -> dict:
         "games_invalid_paths": games_invalid_paths,
         "has_credentials": parsed.get("credentials_export") is not None,
         "is_identical": is_identical,
+        # another PC's file: its titles are not added here, and this PC's paths are kept (apply_import_chosen)
+        "from_other_pc": not from_this_machine(parsed),
     }
 
 
@@ -276,6 +282,8 @@ def apply_import(
     import_credentials: bool = True,
     merge_strategy: str = "keep_local",
     machine_paths: bool = True,
+    add_missing: bool = True,
+    _snapshot: bool = True,
 ) -> dict:
     """Apply an imported config. Returns summary dict.
 
@@ -286,12 +294,18 @@ def apply_import(
     already has keeps every path and every provider record it has (nothing is added, nothing is cleared, even a folder
     that does not exist right now: a drive that is unplugged, a game not yet started), and a game it lacks comes in
     with only the paths that exist on this PC.
+
+    add_missing: False when keeping in step with another PC: a title this library lacks is NOT added - being in a
+    library is being installed on that computer, and the other PC's library says nothing about this one. Those
+    titles are returned in summary["not_in_library"] (their entries) for the caller to do with as it sees fit
+    (core.config_sync: the cards of the games that are Not installed here).
     """
     from core.config_manager import get_config
     from core.library import get_library, GameEntry
 
-    # Safety snapshot before making changes
-    save_config_snapshot("pre_import")
+    # Safety snapshot before making changes (*_snapshot* False: the caller took it - one import, one snapshot)
+    if _snapshot:
+        save_config_snapshot("pre_import")
 
     summary = {
         "settings_applied": 0,
@@ -299,6 +313,7 @@ def apply_import(
         "games_merged": 0,
         "credentials_imported": False,
         "paths_cleared": [],
+        "not_in_library": [],
     }
 
     config = get_config()
@@ -307,10 +322,18 @@ def apply_import(
     # ── Settings ────────────────────────────────────────────────────────
     if import_settings:
         imported_settings = parsed.get("settings", {})
+        from core import folder_tree
         for k, v in imported_settings.items():
             if not crosses_machines(k):
                 continue            # (a file never sets these: see _NEVER_CROSSES_MACHINES)
+            if k in (folder_tree.FOLDERS_KEY, folder_tree.DELETED_KEY):
+                continue            # (merged below, not replaced: see core.folder_tree)
             config.set(k, v)
+            summary["settings_applied"] += 1
+        # The Library's folders are merged, not replaced: a folder only this PC has stays, the games follow a
+        # rename or a move, and come out of a folder the file deleted.
+        if folder_tree.apply_remote(imported_settings.get(folder_tree.FOLDERS_KEY) or [],
+                                    imported_settings.get(folder_tree.DELETED_KEY) or {}):
             summary["settings_applied"] += 1
         config.save()
 
@@ -333,6 +356,8 @@ def apply_import(
                     summary["paths_cleared"].append(name)
                 lib.update_game(existing)
                 summary["games_merged"] += 1
+            elif not add_missing:
+                summary["not_in_library"].append(gd)
             else:
                 # Add as new game with fresh ID
                 new_entry = GameEntry.from_dict(gd)
@@ -378,6 +403,36 @@ def apply_import(
             summary["credentials_skipped_machine"] = True
             logger.info("Credentials skipped — different machine")
 
+    return summary
+
+
+def from_this_machine(parsed: dict) -> bool:
+    """The file was written by this installation (an export of its own, restored after a reinstall, say)."""
+    from core.machine import get_machine_id
+    mid = str((parsed or {}).get("machine_id", "") or "")
+    return bool(mid) and mid == (get_machine_id() or "")
+
+
+def apply_import_chosen(parsed: dict, import_settings: bool, import_library: bool, import_credentials: bool,
+                        merge_strategy: str = "keep_local") -> dict:
+    """What a manual import does with the player's choices (Settings → Transfer, the question when a provider is
+    connected): apply_import - except that the library of ANOTHER PC is taken in as the automatic sync takes it
+    (core.config_sync.import_library). Being in a library is being installed on that computer: none of its titles
+    is added here, the ones Not installed here have their cards brought up to date, the games both have get the
+    details missing here (no path, program or provider record of this PC's is touched, whatever *merge_strategy*
+    says), and differing values are marked on their cards. A file this installation wrote itself restores its own
+    library, as before."""
+    if not import_library or from_this_machine(parsed):
+        return apply_import(parsed, import_settings, import_library, import_credentials, merge_strategy)
+    save_config_snapshot("pre_import")
+    summary = apply_import(parsed, import_settings, False, import_credentials, merge_strategy, _snapshot=False)
+    from core import config_sync
+    pre = config_sync.Preflight(kind="foreign", parsed=parsed, machine_name=str(parsed.get("machine_name", "") or ""))
+    lib_summary = config_sync.import_library(pre, [], _snapshot=False)
+    for key in ("games_added", "games_merged", "paths_cleared", "not_in_library", "cards_updated",
+                "details_new", "details_changed"):
+        if key in lib_summary:
+            summary[key] = lib_summary[key]
     return summary
 
 

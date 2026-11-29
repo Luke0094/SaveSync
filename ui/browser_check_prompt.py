@@ -68,21 +68,21 @@ def confirm_privacy_note(parent) -> bool:
     """Before the browser opens for a manual check: what stays of it, and where to clear it - asked to go on. Not
     shown once the user ticked "Don't show again" (Settings, the anti-bot check browser section, shows it again).
     True to go on."""
-    from PySide6.QtWidgets import QCheckBox, QMessageBox
+    from PySide6.QtWidgets import QMessageBox
     from core.config_manager import get_config
     from i18n import t
-    from ui.modal_helpers import message_box_window_modal
+    from ui.modal_helpers import message_box_with_checkbox_window_modal
     config = get_config()
     if not config.get(PRIVACY_NOTE_KEY, True):
         return True
-    dont_show = QCheckBox(t("browser_check.privacy_dont_show"))
     Ok, Cancel = QMessageBox.StandardButton.Ok, QMessageBox.StandardButton.Cancel
-    reply = message_box_window_modal(parent, QMessageBox.Icon.Information, t("browser_check.privacy_title"),
-                                     t("browser_check.privacy_note"), Ok | Cancel, default_button=Ok,
-                                     button_texts={Ok: t("browser_check.privacy_go")}, checkbox=dont_show)
+    reply, dont_show = message_box_with_checkbox_window_modal(
+        parent, QMessageBox.Icon.Information, t("browser_check.privacy_title"), t("browser_check.privacy_note"),
+        t("browser_check.privacy_dont_show"), Ok | Cancel, default_button=Ok,
+        button_texts={Ok: t("browser_check.privacy_go")})
     if reply != Ok:
         return False
-    if dont_show.isChecked():
+    if dont_show:
         config.set(PRIVACY_NOTE_KEY, False)
     return True
 

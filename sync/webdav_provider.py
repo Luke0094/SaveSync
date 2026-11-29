@@ -200,8 +200,11 @@ class WebDAVProvider(SyncProvider):
             # Atomic upload: send to a temp name, then server-side MOVE onto
             # the final path — an interrupted transfer must never leave a
             # truncated index.json/zip at the real location (download() below
-            # already has the mirror-image tmp+replace).
-            tmp_remote = remote_path + ".tmp"
+            # already has the mirror-image tmp+replace). The temp name is this
+            # write's own: two machines writing the same file at once (the
+            # shared index.json) must not write into each other's temp file.
+            import uuid as _uuid
+            tmp_remote = f"{remote_path}.{_uuid.uuid4().hex[:12]}.tmp"
             self._client.upload_sync(remote_path=tmp_remote, local_path=str(local_path))
             try:
                 self._client.move(remote_path_from=tmp_remote,

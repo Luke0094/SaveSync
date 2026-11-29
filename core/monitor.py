@@ -29,7 +29,7 @@ except ImportError:
 
 from core.config_manager import get_config
 from core.exe_stems import NEVER_A_GAME_PROCESS_STEMS as _NEVER_A_GAME_PROCESS_STEMS
-from core.exe_stems import expand_stems, stem_in
+from core.exe_stems import expand_stems, is_crash_handler_name, stem_in
 from core.library import get_library, GameEntry
 
 logger = logging.getLogger(__name__)
@@ -278,6 +278,14 @@ def _stem_ignored(stem: str, *stem_sets) -> bool:
     return False
 
 
+def _process_stem_ignored(stem: str, *extra_sets) -> bool:
+    """A process the monitor leaves out by its name: a listed program or a satellite of one (_stem_ignored over
+    _SYSTEM_STEMS and *extra_sets*), or a crash reporter by what its name says (core.exe_stems.is_crash_handler_name -
+    "BraveCrashHandler64", "UnityCrashHandler64", "CrashReportClient"...). A program of the library is followed whatever
+    SaveSync's lists say, never against the player's own (see ProcessMonitor._library_programs)."""
+    return _stem_ignored(stem, _SYSTEM_STEMS, *extra_sets) or is_crash_handler_name(stem)
+
+
 # ── Never proposed as a new game ─────────────────────────────────────────────
 #
 # Programs that are never a game, kept from being ANNOUNCED as an unknown one
@@ -390,7 +398,7 @@ def never_announced(exe: str) -> bool:
     game queue drops from detections recorded before a rule covered them (ui.unknown_history.pending_entries)."""
     if not exe:
         return False
-    return _stem_ignored(_stem(Path(exe).name), _SYSTEM_STEMS) or never_proposed(exe)
+    return _process_stem_ignored(_stem(Path(exe).name)) or never_proposed(exe)
 
 
 def _get_launcher_appid(pid: int) -> Optional[str]:
@@ -958,6 +966,12 @@ class ProcessMonitor(QObject):
             return result
         gen = self._snap_gen
         cache = self._snap_verdicts
+        # The programs of the library are followed whatever their name (see _library_programs). When they changed - a
+        # game added, its program changed - the verdicts cached under the old ones are not replayed: a program the
+        # player has just added may be running already, filtered out by its name.
+        lib_stems, lib_paths, lib_changed = self._library_programs()
+        if lib_changed:
+            cache = {}
         fresh: dict[ProcessKey, Optional[dict]] = {}
         try:
             for proc in psutil.process_iter(["pid", "name", "create_time"]):
@@ -979,9 +993,12 @@ class ProcessMonitor(QObject):
                     retry = False
                     if name and not (_IS_WINDOWS
                                      and not name.lower().endswith(".exe")):
-                        # Cheap stem-level rejection BEFORE the exe fetch.
+                        # Cheap stem-level rejection BEFORE the exe fetch - not for a name a program of the library
+                        # carries (whether it IS that program is told by its path, below), unless the player
+                        # ignored that name: what they left out stays out.
                         s = _stem(name)
-                        if not _stem_ignored(s, _SYSTEM_STEMS, self._ignored_cache):
+                        if ((s in lib_stems and not _stem_ignored(s, self._ignored_cache))
+                                or not _process_stem_ignored(s, self._ignored_cache)):
                             try:
                                 exe = (proc.exe() or "").strip()
                             except (psutil.AccessDenied, psutil.ZombieProcess):
@@ -1002,8 +1019,13 @@ class ProcessMonitor(QObject):
                                         self._wine_unresolved[key] = tries
                                         retry = tries < 6
                             # Only skip known system processes — never skip
-                            # unknown ones.
-                            if exe and not self._is_system_process(name, exe):
+                            # unknown ones. A program of the library (the very file the player added) is followed
+                            # whatever SaveSync's own lists say - they are there to keep things from being PROPOSED -
+                            # but never against the player's: one they ignored (used through SaveSync as a launcher
+                            # only, say) stays ignored.
+                            if exe and ((self._is_library_program(exe, lib_paths)
+                                         and not self._ignored_by_player(name, exe))
+                                        or not self._is_system_process(name, exe)):
                                 verdict = {"name": name, "exe": exe}
                     if not retry:
                         fresh[key] = verdict
@@ -1031,7 +1053,7 @@ class ProcessMonitor(QObject):
         every poll.
         """
         s = _stem(name)
-        if _stem_ignored(s, _SYSTEM_STEMS, self._ignored_cache):
+        if _process_stem_ignored(s, self._ignored_cache):
             return True
         if not exe:
             return False
@@ -1211,7 +1233,58 @@ class ProcessMonitor(QObject):
         self._exe_lookup = None
         self._stem_lookup = None
         self._name_lookup = None
+        self._lib_programs = None           # (rebuilt by the next poll: see _library_programs)
         self._proc_match_cache.clear()
+
+    def _library_programs(self) -> tuple:
+        """(stems, paths, changed): the programs of the library - each game's own and the other versions it has run
+        from - by name (stem, lowered) and by path (as written and resolved, lowered). A player who added a program
+        to the library wants it followed, even one whose name SaveSync's lists leave out (a crash handler, a
+        browser, a tool): those lists keep things from being PROPOSED, and are no reason to ignore what was chosen
+        by hand. The player's own exclusions still win (_ignored_by_player).
+        *changed*: they are not the ones the previous poll had (the cached verdicts must be made again)."""
+        progs = getattr(self, "_lib_programs", None)
+        if progs is not None:
+            return progs[0], progs[1], False
+        stems: set = set()
+        paths: set = set()
+        try:
+            for g in get_library().all_games():
+                for p in [g.exe_path, *((g.exe_path_versions or {}).keys())]:
+                    if not p:
+                        continue
+                    stems.add(_stem(Path(p).name))
+                    paths.add(p.lower())
+                    try:
+                        paths.add(str(Path(p).resolve()).lower())
+                    except (OSError, ValueError, RuntimeError):
+                        pass
+        except Exception:
+            logger.debug("library programs not read", exc_info=True)
+        prev = getattr(self, "_lib_programs_prev", None)
+        changed = prev is not None and prev != (stems, paths)
+        self._lib_programs = self._lib_programs_prev = (stems, paths)
+        return stems, paths, changed
+
+    def _ignored_by_player(self, name: str, exe: str) -> bool:
+        """The player's own exclusions, as _is_system_process reads them: the ignored processes (by name or path) and
+        the programs told "don't show again". Unlike SaveSync's built-in lists, these win over the library."""
+        if _stem_ignored(_stem(name), self._ignored_cache):
+            return True
+        if not exe:
+            return False
+        if exe in self._suppressed_raw:
+            return True
+        resolved = self._resolve_proc_exe(exe)
+        return resolved in getattr(self, "_ignored_paths", ()) or resolved in self._suppressed_resolved
+
+    def _is_library_program(self, exe: str, lib_paths=None) -> bool:
+        """*exe* is the very file of a program of the library (see _library_programs)."""
+        if not exe:
+            return False
+        if lib_paths is None:
+            lib_paths = self._library_programs()[1]
+        return exe.lower() in lib_paths or self._resolve_proc_exe(exe) in lib_paths
 
     def prune_caches(self):
         """Invalidate the library-derived lookup tables.

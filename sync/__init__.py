@@ -798,6 +798,8 @@ class SyncWorker(QThread):
                     combined.files_uploaded += result.files_uploaded
                     combined.files_downloaded += result.files_downloaded
                     combined.bytes_transferred += result.bytes_transferred
+                    if result.success and not result.conflicts:
+                        combined.seen_remote_ids.update(result.seen_remote_ids or {})
                     # A folder move re-published the index too, even when the
                     # sync itself then found nothing further to send.
                     combined.index_published = (
@@ -1444,6 +1446,26 @@ class SyncOrchestrator(QObject):
                     _meta = dict(_er.cloud_metadata)
                     _meta.pop("remote_folder_reset", None)
                     _gl().update_game_fields(game_id, cloud_metadata=_meta)
+            except Exception:
+                pass
+        # What the remote indexes held when this run was done with them: the divergence gate's "seen" (see
+        # SyncProvider.sync_backups). Only a run that went through - a divergence left unanswered is asked again.
+        try:
+            _seen_now = (getattr(result, "seen_remote_ids", None)
+                         if result.success and not result.conflicts else None)
+        except Exception:
+            _seen_now = None
+        if _seen_now:
+            try:
+                from core.library import get_library as _gl
+                _es = _gl().get_by_id(game_id)
+                if _es is not None:
+                    _ms = dict(_es.cloud_metadata or {})
+                    _seen = dict(_ms.get("cloud_seen_ids") or {})
+                    _seen.update(_seen_now)
+                    if _seen != _ms.get("cloud_seen_ids"):
+                        _ms["cloud_seen_ids"] = _seen
+                        _gl().update_game_fields(game_id, cloud_metadata=_ms)
             except Exception:
                 pass
         # Stamp the machine_id on cloud_metadata so other machines can detect cross-machine syncs

@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 from core.exe_stems import (
     NEVER_A_GAME_STEMS as _NOISE_STEMS,
     TOOL_RUNTIME_STEMS as _TOOL_RUNTIME_STEMS,
+    is_crash_handler_name,
     normalize_stem,
     stem_in,
 )
@@ -46,7 +47,7 @@ from core.exe_stems import (
 # because "Remove Heart.exe" is a plausible game title.
 _NOISE_PREFIXES = ("unins", "uninstall", "uninst")
 _NOISE_FRAGMENTS = (
-    "uninstall", "iconupdater", "crashhandler", "crashreporter",
+    "uninstall", "iconupdater",
     "vcredist", "dxsetup", "prereqsetup", "gameupdate", "gameupdater",
 )
 # Folders never worth descending into for a game binary.
@@ -81,6 +82,8 @@ def _is_noise_exe(path: Path) -> bool:
     if stem_in(stem, _NOISE_STEMS):
         return True
     if any(stem.startswith(prefix) or clean_stem.startswith(prefix) for prefix in _NOISE_PREFIXES):
+        return True
+    if is_crash_handler_name(stem):         # (the shared rule: see core.exe_stems.CRASH_NAME_TOKENS)
         return True
     return any(fragment in stem or fragment in clean_stem for fragment in _NOISE_FRAGMENTS)
 

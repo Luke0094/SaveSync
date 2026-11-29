@@ -154,10 +154,16 @@ class SyncResult:
     # mirror the index elsewhere (the master index) key off this rather than
     # off the transfer counts, which stay 0 for exactly those runs.
     index_published: bool = False
+    # {provider id: [backup ids]}: what the remote index held when this run was done with it. Kept per game by a
+    # successful run (cloud_metadata["cloud_seen_ids"]): the next run asks about another machine's backups only
+    # when they are NEW since then (see the divergence gate in sync_backups).
+    seen_remote_ids: Optional[dict] = None
 
     def __post_init__(self):
         if self.conflicts is None:
             self.conflicts = []
+        if self.seen_remote_ids is None:
+            self.seen_remote_ids = {}
 
 
 class SyncProvider(ABC):
@@ -316,19 +322,43 @@ class SyncProvider(ABC):
                 result.message = t("core.sync_index_unconfirmed")
                 return result
 
+        remote_at_start = set(remote_ids)
+
         # ── 2b. Cross-machine divergence gate (auto direction only) ───────
         # Both sides progressed independently: this machine has new backups
-        # to upload AND the remote holds backups from ANOTHER machine this
-        # one never confirmed downloads from. Instead of silently merging
-        # the two histories, report a conflict — the worker raises the
-        # ConflictDialog and the user's choice re-runs the sync with an
-        # explicit direction (up / down / both). Once this machine is in
-        # download_confirmed_machines (or pending_local_wins is set), the
-        # gate stays open and auto sync proceeds normally.
+        # to upload AND the remote holds backups from ANOTHER machine that
+        # are new since this machine last synced this game (and that it does
+        # not have). Instead of silently merging the two histories, report a
+        # conflict — the worker raises the ConflictDialog and the user's
+        # choice re-runs the sync with an explicit direction (up / down /
+        # both). "New since" is read off the ids the last successful sync saw
+        # up there (cloud_metadata["cloud_seen_ids"], per provider): it used
+        # to be a list of machines that had "confirmed" - which every upload
+        # set to this machine itself, so after the first upload the question
+        # was never asked again. pending_local_wins ("keep local") still opens it.
         if direction == "auto" and remote_entries:
             try:
                 from core.machine import get_machine_id
                 _my_mid = get_machine_id()
+                _lib_entry = None
+                try:
+                    from core.library import get_library
+                    _lib_entry = get_library().get_by_id(game_id)
+                except Exception:
+                    pass
+                _meta = (_lib_entry.cloud_metadata or {}) if _lib_entry is not None else {}
+                _seen = (_meta.get("cloud_seen_ids") or {}).get(self.PROVIDER_ID)
+                if _seen is None:
+                    # Never recorded (a sync made before this was kept): a game this machine already published
+                    # was settled then - what is up there now is taken as seen. One it never published is asked
+                    # about, as a first meeting always was.
+                    _seen = (remote_ids if _my_mid in (_meta.get("download_confirmed_machines") or [])
+                             else set())
+                _seen = set(_seen)
+                try:
+                    _tomb = backup_manager.get_deleted_backup_ids(game_id)
+                except Exception:
+                    _tomb = set()
                 _local_new = [
                     e for e in local_entries
                     if e.backup_id not in remote_ids
@@ -337,21 +367,11 @@ class SyncProvider(ABC):
                 _foreign_new = [
                     e for e in remote_entries
                     if e.get("backup_id") and e["backup_id"] not in local_ids
+                    and e["backup_id"] not in _seen and e["backup_id"] not in _tomb
                     and e.get("machine_id") and e["machine_id"] != _my_mid
                 ]
                 if _local_new and _foreign_new:
-                    _skip_gate = False
-                    try:
-                        from core.library import get_library
-                        _lib_entry = get_library().get_by_id(game_id)
-                        if _lib_entry is not None:
-                            _skip_gate = (
-                                _lib_entry.pending_local_wins
-                                or _my_mid in (_lib_entry.cloud_metadata or {}).get(
-                                    "download_confirmed_machines", [])
-                            )
-                    except Exception:
-                        pass
+                    _skip_gate = bool(_lib_entry is not None and _lib_entry.pending_local_wins)
                     if not _skip_gate:
                         result.conflicts = [e["backup_id"] for e in _foreign_new]
                         result.conflict_local_dt = max(
@@ -365,6 +385,9 @@ class SyncProvider(ABC):
                         return result
             except Exception as e:
                 _log.debug(f"sync_backups: divergence gate skipped: {e}")
+
+        uploaded_rows: dict = {}        # backup_id -> its row: what this run adds to the remote index
+        refreshed_rows: dict = {}       # backup_id -> its row: this machine's rows it rewrites there (4b)
 
         # ── 3. Upload local-only backups ─────────────────────────────────
         # Pre-confirmation (temporary) backups stay local: they cover
@@ -398,9 +421,10 @@ class SyncProvider(ABC):
                         entry.cloud_metadata["synced_to"] = synced
                         backup_manager._mark_synced(entry.backup_id, self.PROVIDER_ID)
                     # Add to remote entries for the index update
-                    remote_entries.append(
-                        backup_manager.publishable_dict(entry))
+                    _row = backup_manager.publishable_dict(entry)
+                    remote_entries.append(_row)
                     remote_ids.add(entry.backup_id)
+                    uploaded_rows[entry.backup_id] = _row
                 else:
                     _log.error(f"Failed to upload backup {entry.backup_id}")
                     result.success = False
@@ -545,6 +569,7 @@ class SyncProvider(ABC):
                     _fresh = backup_manager.publishable_dict(_local)
                     if _fresh != _rd:
                         remote_entries[_i] = _fresh
+                        refreshed_rows[_rd.get("backup_id")] = _fresh
                         metadata_changed = True
                 if metadata_changed:
                     _log.info(
@@ -553,18 +578,29 @@ class SyncProvider(ABC):
             except Exception as e:
                 _log.debug(f"sync_backups: metadata refresh skipped: {e}")
         # ── 5. Upload updated remote index.json ──────────────────────────
-        # Update the remote index whenever something changed (uploads, downloads,
-        # metadata edits, or an explicit "up" direction) so the index always
-        # reflects the current merged state across all machines.
-        if (result.files_uploaded > 0 or result.files_downloaded > 0
-                or metadata_changed or direction in ("up", "down")):
+        # Update the remote index when this run has something of its own to put
+        # there (uploads, metadata edits) or was told to ("up"). A run that only
+        # downloaded has nothing to add: rewriting the index then could only
+        # erase a row another machine wrote in the meantime.
+        if (uploaded_rows or refreshed_rows or result.files_uploaded > 0
+                or metadata_changed or direction == "up"):
+            # Made from the index as it is NOW, not the copy read at the start of this run (see publish_index): a
+            # row another machine added meanwhile stays, one it removed stays removed, and what this run brings -
+            # its new backups, its own rows rewritten - goes on top.
+            def _with_mine(now: list) -> list:
+                at = {r.get("backup_id"): i for i, r in enumerate(now)}
+                for bid, row in refreshed_rows.items():
+                    if bid in at:
+                        now[at[bid]] = row
+                for bid, row in uploaded_rows.items():
+                    if bid not in at:
+                        at[bid] = len(now)
+                        now.append(row)
+                return now
             try:
-                import tempfile
-                with tempfile.NamedTemporaryFile(mode="w", suffix=".json",
-                                                  delete=False, encoding="utf-8") as f:
-                    _json.dump(remote_entries, f, indent=2)
-                    idx_tmp = Path(f.name)
-                if not self.upload(idx_tmp, remote_index_path):
+                written, rows, before_write, _confirmed = self.publish_index(
+                    remote_index_path, remote_entries, _with_mine, must_have=set(uploaded_rows))
+                if not written:
                     # A failure, not a warning: the remote index IS the
                     # record. Zips that went up without it are invisible to
                     # every other machine, and a run that reported success
@@ -572,15 +608,41 @@ class SyncProvider(ABC):
                     # — nothing would ever come back for it.
                     _log.error("Failed to upload updated remote index.json")
                     result.success = False
-                elif (result.files_uploaded > 0 or result.files_downloaded > 0
-                        or metadata_changed):
-                    # Not for an explicit up/down that re-sent the same index:
-                    # nothing new was published then.
-                    result.index_published = True
-                idx_tmp.unlink(missing_ok=True)
+                else:
+                    remote_entries = rows
+                    remote_ids = {r.get("backup_id") for r in rows if r.get("backup_id")}
+                    if (result.files_uploaded > 0 or result.files_downloaded > 0
+                            or metadata_changed):
+                        # Not for an explicit up/down that re-sent the same index:
+                        # nothing new was published then.
+                        result.index_published = True
+                    # Another machine published backups of this game while this one was publishing its own: the
+                    # two went on independently, which is the divergence the gate above asks about - found too
+                    # late for the gate, so asked now (this machine's backups are up there already; the answer
+                    # decides which save is played on from here).
+                    if direction == "auto" and uploaded_rows:
+                        from core.machine import get_machine_id as _gm
+                        _me2 = _gm()
+                        arrived = [r for r in before_write
+                                   if r.get("backup_id") and r["backup_id"] not in remote_at_start
+                                   and r["backup_id"] not in uploaded_rows
+                                   and r.get("machine_id") and r["machine_id"] != _me2]
+                        if arrived:
+                            result.conflicts = [r["backup_id"] for r in arrived]
+                            result.conflict_local_dt = max(
+                                (str(r.get("created_at") or "") for r in uploaded_rows.values()), default="")
+                            result.conflict_remote_dt = max(
+                                (str(r.get("created_at") or "") for r in arrived), default="")
+                            _log.info(f"sync_backups: {len(arrived)} backup(s) of another machine arrived for "
+                                      f"{game_folder} while this one was publishing - asking")
             except Exception as e:
                 _log.error(f"Could not update remote index: {e}")
                 result.success = False
+
+        # What this run SAW up there - what the gate above weighed - plus what it put there itself: kept by a
+        # successful run (see the gate). Never a row that turned up later in the run (another machine writing
+        # meanwhile): one this machine did not weigh stays unseen, and the next run's gate asks about it.
+        result.seen_remote_ids = {self.PROVIDER_ID: sorted(b for b in (remote_at_start | set(uploaded_rows)) if b)}
 
         if result.success:
             # A sync has been here and published whatever needed publishing,
@@ -629,13 +691,86 @@ class SyncProvider(ABC):
             if tmp_path:
                 tmp_path.unlink(missing_ok=True)
 
+    # ── The remote index, written by more than one machine ────────────────
+    # index.json is one file that every machine rewrites whole, and no provider here offers a write that fails when
+    # the file changed since it was read. Two machines finishing a session at the same moment both read it, both
+    # add their row, both write - and the second write erased the first one's row (its zip stayed, invisible), with
+    # neither asked anything. So a write is made from the index as it is just before writing, read back, and done
+    # again while what this run put in (or took out) is not there.
+
+    _INDEX_ATTEMPTS = 3
+
+    def _read_index_rows(self, remote_index_path: str) -> Optional[list]:
+        """The remote index's rows: [] when there is none, None when it could not be read."""
+        import json as _json
+        import tempfile
+        tmp_path = None
+        try:
+            if not self.remote_exists(remote_index_path):
+                return []
+            with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+            if not self.download(remote_index_path, tmp_path):
+                return None
+            with open(tmp_path, encoding="utf-8") as f:
+                rows = _json.load(f)
+            return rows if isinstance(rows, list) else None
+        except Exception:
+            return None
+        finally:
+            if tmp_path:
+                tmp_path.unlink(missing_ok=True)
+
+    def _upload_index_rows(self, remote_index_path: str, rows: list) -> bool:
+        import json as _json
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as f:
+            _json.dump(rows, f, indent=2)
+            idx_tmp = Path(f.name)
+        try:
+            return bool(self.upload(idx_tmp, remote_index_path))
+        finally:
+            idx_tmp.unlink(missing_ok=True)
+
+    def publish_index(self, remote_index_path: str, stale_rows: list, change,
+                      must_have=(), must_not_have=()) -> tuple:
+        """Rewrite the remote index as *change*(its rows as they are now) - *stale_rows*, what this run read at its
+        start, standing in for an index that cannot be read now (a failed fetch must not become an index without
+        the other machines' rows) - then read it back: while an id of *must_have* is missing from it, or one of
+        *must_not_have* is in it, another machine wrote over this one, and the write is made again from what it
+        wrote (a few times, a moment apart). An index that cannot be read back is taken as written.
+        (written: bool, the rows the write was made from, the rows read just before that write, confirmed: bool)."""
+        import logging as _logging
+        import random
+        import time
+        _log = _logging.getLogger(__name__)
+        want, unwanted = set(must_have), set(must_not_have)
+        rows, base = list(stale_rows), list(stale_rows)
+        for attempt in range(self._INDEX_ATTEMPTS):
+            fresh = self._read_index_rows(remote_index_path)
+            base = fresh if fresh is not None and (fresh or not stale_rows) else list(stale_rows)
+            rows = change([dict(r) for r in base if isinstance(r, dict)])
+            if not self._upload_index_rows(remote_index_path, rows):
+                return False, rows, base, False
+            back = self._read_index_rows(remote_index_path)
+            if back is None:
+                return True, rows, base, False
+            ids = {r.get("backup_id") for r in back if isinstance(r, dict)}
+            if want <= ids and not (unwanted & ids):
+                return True, rows, base, True
+            _log.info(f"publish_index: {remote_index_path} was written over by another machine meanwhile - "
+                      f"writing it again (attempt {attempt + 2} of {self._INDEX_ATTEMPTS})")
+            time.sleep(random.uniform(0.4, 1.6))
+        _log.warning(f"publish_index: {remote_index_path} kept being written over; the next sync puts this "
+                     f"machine's rows back")
+        return True, rows, base, False
+
     def enforce_remote_limits(self, game_folder: str, remote_entries: list[dict],
         max_backups: int,
         retention_days: int,
         min_kept: int,
     ) -> list[dict]:
         """Delete remote backups that exceed limits. Returns the kept entries."""
-        import json as _json
         from core.backup import BackupEntry as _BE, BackupManager
 
         entry_objs = []
@@ -667,15 +802,15 @@ class SyncProvider(ABC):
 
         kept = [d for d in remote_entries if d.get("backup_id") not in to_delete]
 
-        # Update remote index
+        # Update remote index - from the index as it is now, not the copy this run read: a row another machine
+        # added in the meantime is kept (see publish_index)
         try:
-            import tempfile
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".json",
-                                              delete=False, encoding="utf-8") as f:
-                _json.dump(kept, f, indent=2)
-                idx_tmp = Path(f.name)
-            self.upload(idx_tmp, f"{remote_base}/index.json")
-            idx_tmp.unlink(missing_ok=True)
+            _ok, rows, _base, _confirmed = self.publish_index(
+                f"{remote_base}/index.json", kept,
+                lambda now: [d for d in now if d.get("backup_id") not in to_delete],
+                must_not_have=to_delete)
+            if _ok:
+                kept = rows
         except Exception:
             pass
 

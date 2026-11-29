@@ -61,6 +61,7 @@ def setup_logging():
         ],
     )
     logging.info(f"=== {APP_NAME} v{APP_VERSION} starting ===")
+    _install_uncaught_logger()
     # SAVESYNC_DEBUG=1: SaveSync's own DEBUG lines too (INFO is what is written otherwise). The detail of what the windows made for a game
     # did - each dialog adopted, how the system sees it, the typing, the menus - is DEBUG; only what is wrong is INFO or above.
     if os.environ.get("SAVESYNC_DEBUG") == "1":
@@ -69,6 +70,21 @@ def setup_logging():
         logging.info("SAVESYNC_DEBUG=1: SaveSync's DEBUG lines are written too")
     if _tracing_enabled():
         _install_spawn_tracer()
+
+
+def _install_uncaught_logger() -> None:
+    """An exception nothing caught - above all one raised in a Qt slot, which PySide hands to sys.excepthook and then
+    carries on - is written to savesync.log. The packaged build has no console, so it used to go nowhere: the action
+    the slot was doing simply did not happen, and the log said nothing (a "Remove" from the library that removed
+    nothing was found that way). The previous hook still runs after."""
+    previous = sys.excepthook
+
+    def _hook(exc_type, exc, tb):
+        if not issubclass(exc_type, KeyboardInterrupt):
+            logging.getLogger("uncaught").error("Uncaught exception", exc_info=(exc_type, exc, tb))
+        previous(exc_type, exc, tb)
+
+    sys.excepthook = _hook
 
 
 def _tracing_enabled() -> bool:

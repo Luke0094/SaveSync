@@ -92,8 +92,10 @@ class LocalProvider(SyncProvider):
         except ValueError:
             return False
         dest.parent.mkdir(parents=True, exist_ok=True)
-        # Write to .tmp sibling then atomic rename - prevents corrupt partial files
-        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        # Write to .tmp sibling then atomic rename - prevents corrupt partial files. The sibling is this write's
+        # own: two machines writing the shared index.json at once must not write into each other's temp file.
+        import uuid as _uuid
+        tmp = dest.with_name(f"{dest.name}.{_uuid.uuid4().hex[:12]}.tmp")
         try:
             shutil.copy2(local_path, tmp)
             tmp.replace(dest)   # atomic on same filesystem

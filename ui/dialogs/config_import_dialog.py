@@ -99,12 +99,18 @@ class ConfigImportPreviewDialog(QDialog):
         n_existing = len(preview.get("games_existing", []))
         n_invalid = len(preview.get("games_invalid_paths", []))
 
+        # Another PC's file: its library is taken in as the automatic sync takes it (core.config_transfer.
+        # apply_import_chosen) - nothing added, this PC's paths kept - so neither the counts nor the path choice
+        # below say what they say for a file of this PC's own.
+        other_pc = bool(preview.get("from_other_pc"))
         if n_diff:
             summary_parts.append(t("config_transfer.settings_changes", count=n_diff))
         if n_new:
-            summary_parts.append(t("config_transfer.new_games", count=n_new))
+            summary_parts.append(t("config_transfer.new_games_other_pc" if other_pc else "config_transfer.new_games",
+                                   count=n_new))
         if n_existing:
-            summary_parts.append(t("config_transfer.existing_games", count=n_existing))
+            summary_parts.append(t("config_transfer.existing_games_other_pc" if other_pc
+                                   else "config_transfer.existing_games", count=n_existing))
         if n_invalid:
             summary_parts.append(t("config_transfer.invalid_paths", count=n_invalid))
 
@@ -146,8 +152,9 @@ class ConfigImportPreviewDialog(QDialog):
         self._chk_creds.setEnabled(has_credentials)
         layout.addWidget(self._chk_creds)
 
-        # Merge strategy (only relevant if there are existing games)
-        if n_existing > 0:
+        # Merge strategy (only relevant if there are existing games - and only for a file of this PC's: another PC's
+        # never sets where a game lives here)
+        if n_existing > 0 and not other_pc:
             layout.addWidget(_separator())
 
             merge_label = QLabel(t("config_transfer.merge_strategy_label"))

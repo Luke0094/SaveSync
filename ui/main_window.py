@@ -779,6 +779,7 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         self._library_page.sync_requested.connect(self._sync_game)
         self._library_page.launch_requested.connect(self._launch_game)
         self._library_page.review_provisional_requested.connect(self._show_provisional_paths_manager)
+        self._library_page.review_details_requested.connect(self._review_unsynced_details)
         self._library_page.archived_edit_requested.connect(self._edit_archived_game)
         self._library_page.archived_add_requested.connect(self._add_archived_game)
         self._library_page.archived_delete_requested.connect(self._delete_archived_game)
@@ -5405,6 +5406,9 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         lib.game_added.connect(lambda *_: self._export_config_soon())
         lib.game_removed.connect(lambda *_: self._export_config_soon())
         lib.game_updated.connect(lambda *_: self._export_config_soon())
+        # The Library's folders go up too when only they changed (a folder made, coloured or deleted with no game in
+        # it touches no game): the other PC takes the same change (core.folder_tree).
+        get_config().config_changed.connect(self._on_folders_config_changed)
         # A game's card beside its saves (core.archive_games) follows what the library says of it - written only
         # when it changed - so that it is there, and current, whenever the game leaves the library. Every card
         # is brought up to date once after startup (games added before the cards existed get theirs).
@@ -5447,9 +5451,11 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         due = (not pull_only) and is_push_due()
         if not (due or look or pull_only):
             return
-        # Titles another PC added are no conflict: with the switch on, and once this PC has read or written the file
-        # (the first meeting with an existing configuration is asked about), they are brought in without a question.
-        quiet = bool(cfg.get("auto_export_config_enabled", True)) and bool(cfg.get("last_cloud_config_hash", ""))
+        # Titles only another PC has are no conflict: with the switch on, and once this PC has read or written the file
+        # (the first meeting with an existing configuration is asked about), the file is taken in without a question -
+        # never adding those titles to this library (core.config_sync.import_library).
+        auto_on = bool(cfg.get("auto_export_config_enabled", True))
+        quiet = auto_on and bool(cfg.get("last_cloud_config_hash", ""))
 
         import threading
         from datetime import datetime
@@ -5470,6 +5476,15 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
                     return
                 if not due and pre.kind in ("shrunk", "unreadable"):
                     return      # (nothing to write, so nothing to ask: those questions are about overwriting)
+                if pre.kind == "details":
+                    # Details of games both libraries have: with the switch on they are taken in without a question
+                    # (missing ones filled, differing ones flagged on the card); off, nothing comes in by itself.
+                    if auto_on:
+                        self.config_conflict.emit(pre, "auto-import", "")
+                        return
+                    from core.config_transfer import mark_cloud_config_imported
+                    mark_cloud_config_imported(pre.remote_meta)
+                    pre.kind = "clear"
                 if pre.kind == "foreign" and not pre.merges:
                     # titles the other PC added, and no merge: no conflict
                     if quiet:
@@ -5566,13 +5581,29 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         self._resolve_config_conflict(pre, choice, pairs, key)
 
     def _auto_import_library(self, pre):
-        """The other PC added titles and made no merge: they are brought in without a question (no path, program or
-        provider record of a game this library already has is touched), and what is due goes up afterwards."""
+        """The other PC's library has titles this one lacks and made no merge: no question. Nothing is added to this
+        library (core.config_sync.import_library): the details of the games it shares are joined, the cards of the
+        ones Not installed here are brought up to date - and what is due goes up afterwards."""
         from core import config_sync
         summary = config_sync.import_library(pre, [])
-        self._status_bar.showMessage(t("config_sync.status_synced", machine=pre.machine_name or "?",
-                                       added=summary.get("games_added", 0)), 8000)
+        self._after_library_import(pre, summary)
+        if summary.get("details_new"):
+            self._status_bar.showMessage(t("config_sync.status_details", machine=pre.machine_name or "?",
+                                           count=len(summary["details_new"])), 8000)
+        elif summary.get("cards_updated"):
+            self._status_bar.showMessage(t("config_sync.status_synced", machine=pre.machine_name or "?",
+                                           updated=summary["cards_updated"]), 8000)
         QTimer.singleShot(500, lambda: self._maybe_run_auto_export_config(look=True))
+
+    def _after_library_import(self, pre, summary: dict) -> None:
+        """What an import from another PC changed that the Library shows: the Not installed cards it brought up to
+        date, and the cards whose "values not in sync" notice came, changed or went (recorded after the import had
+        already refreshed them)."""
+        # (the other PC's folders, when they changed these: the Library page hears it from the configuration itself)
+        if summary.get("cards_updated"):
+            self._library_page.refresh_archived()
+        for gid in summary.get("details_changed") or []:
+            self._library_page.refresh_game_status(gid)
 
     def _resolve_config_conflict(self, pre, choice: str, pairs: list, key: str = ""):
         import time
@@ -5589,7 +5620,9 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         if choice == "import":
             summary = config_sync.import_library(pre, pairs)
             self._status_bar.showMessage(t("config_sync.status_imported", machine=pre.machine_name or "?",
-                                           added=summary.get("games_added", 0), merged=len(summary.get("merged", []))), 10000)
+                                           updated=summary.get("cards_updated", 0),
+                                           merged=len(summary.get("merged", []))), 10000)
+            self._after_library_import(pre, summary)
             if summary.get("merge_skipped"):
                 information_window_modal(self, t("app.name"), t("config_sync.merge_skipped"))
             for m in pre.merges:
@@ -8061,6 +8094,9 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
             dlg = AddGameDialog(entry=entry, parent=self)
         else:
             dlg = AddGameDialog(name=name, exe_path=exe_path, parent=self)
+            # A new game (Add game, or an executable / a folder dropped on the Library): the Library turns to
+            # Installed, where its card is - not for an edit, which this same dialog also saves with game_added.
+            dlg.game_added.connect(lambda _e: self._library_page.show_installed())
 
         def _on_added(entry):
             self._session_shown_exes.discard(entry.exe_path)
@@ -8703,6 +8739,10 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         logger.info(f"Syncing {entry.name} after cards were merged into it")
         self._sync_game(game_id)
 
+    def _on_folders_config_changed(self, key: str, _value=None) -> None:
+        if key in ("library_folders", "library_folders_deleted"):
+            self._export_config_soon()
+
     # The wait before an edit's configuration export, so that several edits in a row make one.
     _EXPORT_SOON_MS = 20_000
 
@@ -9008,6 +9048,47 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
                     logger.debug("Backup: MainWindow destroyed before notification")
 
         threading.Thread(target=_do_backup, daemon=True).start()
+
+    def _review_unsynced_details(self, game_id: str):
+        """The card's "values not in sync": the other PC has different values for this game (core.config_sync). The
+        web search's chip window opens with them - each field on "Keep current" until another value is picked - and
+        what is picked is written to the game. What is kept is not asked about again until the other PC changes it."""
+        from core import config_sync
+        from PySide6.QtWidgets import QDialog
+        from ui.dialogs.search_enrichment import EnrichmentMergeDialog
+        lib = get_library()
+        entry = lib.get_by_id(game_id)
+        pending = config_sync.pending_details(entry)
+        machine = pending.pop("", "") or "?"
+        if entry is None or not pending:
+            self._library_page.refresh_game_status(game_id)
+            return
+        current = {"name": entry.name, "has_image": True}
+        model = {"name": [], "images": [], "tags": [], "languages": [], "reviews": [], "source_meta": {},
+                 "base_key": "remote", "base_result": None}
+        for field, chip_field in config_sync.DETAIL_FIELDS.items():
+            current[chip_field] = str(getattr(entry, field, "") or "")
+            model[chip_field] = ([{"source": "remote", "sources": ["remote"], "value": pending[field]}]
+                                 if field in pending else [])
+        model["current"] = current
+        dlg = EnrichmentMergeDialog(model, lambda _key: machine, self, show_back=False,
+                                    intro=t("config_sync.details_intro", machine=machine))
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return          # (nothing written; the card keeps saying so)
+        sel = dlg.selection()
+        taken, kept = {}, []
+        for field, chip_field in config_sync.DETAIL_FIELDS.items():
+            if field not in pending:
+                continue
+            value = sel.get(chip_field)
+            if value:
+                taken[field] = value
+            else:
+                kept.append(field)
+        config_sync.resolve_details(game_id, kept)
+        if taken:
+            lib.update_game_fields(game_id, **taken)     # (refreshes the card, and goes up with the next push)
+        self._library_page.refresh_game_status(game_id)
 
     def _show_provisional_paths_manager(self, game_id: str):
         """Let the user review and confirm a game's provisional (live-tracking-
@@ -9908,6 +9989,8 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         archive_games.store_entry(entry)            # this machine has it again
         logger.info(f"Not installed game added back to the library: {entry.name}")
         self._status_bar.showMessage(t("library.archived_added", name=entry.name), 4000)
+        # (the view stays where it is: the library's game_added redraws it - Not installed loses the title, All games
+        # and the player's folders show it as an installed card)
         exe = entry.exe_path or ""
         if not entry.appid and not (exe and Path(exe).exists()):
             from PySide6.QtCore import QTimer

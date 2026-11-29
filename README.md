@@ -107,7 +107,13 @@ Four groups. Each one lists what it covers; open it for the details.
   pan out — a name-only match, or an unknown process that exited before
   being confirmed — gets a 3-minute cooldown per executable before it's
   evaluated again, so a program that keeps respawning its own short-lived
-  helper process isn't re-asked about on every single spawn
+  helper process isn't re-asked about on every single spawn. Crash reporters
+  are never proposed, by what their name says rather than by a list of names
+  (`UnityCrashHandler64`, `BraveCrashHandler64`, Unreal's `CrashReportClient`,
+  `crashpad_handler`, `steamerrorreporter`…). The built-in lists only keep
+  things from being *proposed*: a program you add to the library yourself is
+  followed whatever its name, even one those lists leave out — but one *you*
+  ignored stays ignored (a program you only start through SaveSync, say)
 - **Cheap process-exit watchdog** — while a game is tracked, a lightweight
   timer (derived from `process_poll_interval`, 0.5–5 s) checks only that
   game's own pid instead of waiting for the next full scan, so closing it
@@ -280,7 +286,9 @@ Four groups. Each one lists what it covers; open it for the details.
 
 - **Automatic sync between PCs** — with a provider connected, the library and your rules (ignored processes,
   save-folder hints, which process is which game…) are kept in step too, with a copy of the preferences beside
-  them: pushed at every change, checked after every game sync, titles another PC added come in on their own.
+  them: pushed at every change, checked after every game sync, game details and rules come in on their own.
+  A game is in the library only on the PC where it is installed: a title only another PC has is never added
+  here, and one that is in *Not installed* here stays there, its details brought up to date.
   It asks only for a conflict (a merge made on another PC, a damaged file, a first meeting), and never changes
   where a game lives on *this* PC. On by default; see [Using more than one PC](#using-more-than-one-pc)
 - **Several cloud copies of one name** — a fork or a homonym makes `Alpha` and `Alpha~…` side by side. A game
@@ -855,6 +863,18 @@ backs up locally, downloads, then re-uploads), plus a dated local-vs-cloud
 comparison. Choosing any of them syncs, so the question doesn't come back. The
 per-game *don't show again* silences the launch prompts for that game.
 
+"Different machine" means backups another PC published **since this one last synced the game**: each PC keeps,
+per game and provider, which backups it has already seen up there, so the question comes back at every real
+divergence, not only the first time. **Keep cloud** plays on from the other PC's newest save.
+
+**Two PCs syncing at the same moment.** A game's cloud `index.json` is one file both rewrite, and no provider offers
+a write that fails when the file changed since it was read. So each PC writes it from the index as it is just
+before writing (a row the other PC added meanwhile is kept), reads it back, and writes again while its own rows are
+missing; a run that only downloaded does not write it at all. When the other PC's backups turn up during the run,
+the divergence is asked about on this PC. With an unlucky timing (the other PC writes after this one has checked)
+a row can still be written over: it is put back, and the divergence asked about, at that PC's next sync at the
+latest. (On Google Drive, two PCs creating a game's very first index at the same moment can leave two copies of it.)
+
 A never-synced game can also answer **"it's a different game"**: the cloud
 folder its title resolves to belongs to a same-titled game from another
 machine, so this one moves to its own folder (`Alpha~7f31c0`) with its backups, and
@@ -881,7 +901,8 @@ cannot settle by itself.
 |---|---|---|
 | Library and rules (and a copy of the preferences) reach the provider | At every change, about twenty seconds after the last one (playtime and window positions don't count) | Only on request |
 | The file there is looked at | After every game sync | Only on request |
-| Titles and rules another PC added | Come in on their own | Not imported |
+| Rules, and details of the games this library has | Come in on their own | Not imported |
+| A title only another PC's library has | Never added here (a game is in the library where it is installed); if it is in *Not installed* here, its card's details are brought up to date | Not imported |
 
 *On request* means: manually (**Settings → Transfer**), when you first connect the provider, when you download
 saves (that only looks — it never uploads), or when a sync runs into a conflict with another PC's library.
@@ -891,16 +912,39 @@ saves (that only looks — it never uploads), or when a sync runs into a conflic
 
 - It carries the library (titles, details, tags, reviews) and your **rules**: save-folder hints, the processes and
   overlays to ignore, which process is which game (confirmed or rejected), the games that never offer a download,
-  what you deleted or unticked in a game's folders, the library's folders. Rules are **joined** with this PC's own
+  what you deleted or unticked in a game's folders. Rules are **joined** with this PC's own
   - this PC's first; nothing is replaced or removed - and a rule about a game follows it **by title**, because game
-  ids differ from PC to PC. A rule about a card the other PC merged ends up on the surviving card.
+  ids differ from PC to PC. A rule about a card the other PC merged ends up on the surviving card. A change of the
+  rules alone is enough for the other PC to take it in at its next sync.
+- The **Library's folders** are kept the same on both PCs, whole: new folders and subfolders (inside folders both
+  already have too), renames, moves, colours and deletions — built once, never again by hand on the other PC. Each
+  folder keeps an id and the time of its last change, so the most recent change of each folder wins; folders both
+  PCs had before this are recognised as the same by their path. The games — installed or not — follow their folder
+  when it is renamed or moved there, and come out of it when it is deleted there (the games themselves are never
+  touched). Which folder you put a game in stays yours: the other PC's only fills a game that is in none.
 - Your **preferences** - theme, language, hotkeys, ports, folders, polling - go up in the pack but are never
   applied by Automatic sync: another PC's stay its own until you import them (**Settings → Transfer**, or the
   question the first time you connect).
 - **Where a game lives is that PC's own business**: the same games may sit on `D:` on one PC and `C:` on another, so
   the save paths, programs and provider records of a game this library already has are never changed by it - not
-  even a folder that doesn't exist right now (an unplugged drive, a game not started yet). A title that is new here
-  arrives with only the paths that exist on this PC.
+  even a folder that doesn't exist right now (an unplugged drive, a game not started yet).
+- **Being in a library is being installed on that PC**: a title only another PC's library has is never added here -
+  not one you removed here, not one you never had. One whose saves are in this PC's archive stays in *Not
+  installed*, and its card takes the other PC's details without a question - that PC plays it, so its are the
+  newest: title (the old one stays in the history), description, developer, year, link, tags, languages, versions
+  typed by hand, reviews. Its paths and program stay this PC's. The card shows the version installed there (the
+  card keeps, as sync bookkeeping, that another PC has the game installed and the program it runs from there;
+  when that PC removes the game, the card notes that too).
+- **Settings → Transfer** and the question when you connect a provider follow the same rule for a file written by
+  **another PC**: nothing is added to this library, the *Not installed* cards are brought up to date, and paths and
+  programs stay this PC's. A file this installation wrote itself (an export restored after a reinstall) restores
+  its own library, as before.
+  A game goes into this library with **Add to library**, or by being run here.
+- For a game **both** libraries have, a detail only the other PC has (description, developer, year, a link…) fills
+  the empty field here; tags, languages and reviews are joined. A description, developer or year that **differs**
+  is never chosen for you: the card shows **≠ Values not in sync**, and its menu's **Review values not in sync…**
+  opens the web search's chip window to pick, field by field. What you keep is not asked about again until the
+  other PC changes it.
 - How often a game is backed up on this PC (its own interval and switch) stays this PC's.
 - The pack is encrypted; the credentials export in it can only be applied on the PC that wrote it.
 - Before anything is uploaded the file on the provider is looked at. If it is not the one this PC last wrote or read
@@ -923,7 +967,7 @@ It asks when there is a **conflict**:
 
 | Answer | What happens |
 |---|---|
-| **Import and merge here** | The titles this library lacks are added and the merges you leave ticked are made here too, so the backups of both titles end up under one folder |
+| **Import and merge here** | The details of the titles both libraries have are joined, the cards of the ones in *Not installed* here are brought up to date (none is added to this library), and the merges you leave ticked are made here too, so the backups of both titles end up under one folder |
 | **Keep this library apart** | This PC's configuration goes to a file of its own, and only the titles in conflict get cloud folders of their own — see below |
 | **Not now** | Nothing changes; the sync that was waiting is let go and the question comes back at a later sync (not for ten minutes) |
 | **Replace it with this PC's** / **Upload anyway** | For a damaged file or a much smaller library: you choose to overwrite the cloud copy |
@@ -1060,6 +1104,20 @@ either. Every backup folder keeps, beside the saves, the game's **card**: `game.
 holds for it — title, tags and genres, description, developer, playtime, rating, the program it ran from. The
 library's sidebar lists those games under **Not installed**, so a game deleted months ago can still be found by its
 tags.
+
+The sidebar has three views, in this order: **All games**, the installed and the Not installed ones in one list, so a
+title is searched and filtered by its chips once, wherever it is (each card stays what it is: a Not installed one
+offers *Add to library*); **Installed** — the games of this computer's library, the one the page opens on (its
+folders sit under it); and **Not installed** alone. Your **folders are collections**, and a collection may hold
+games not installed yet: a Not installed card is dragged into a folder (or filed with *Move to folder*) like any
+other, its folder kept on its card beside the saves, and a folder shows its installed and Not installed games
+together. Renaming, moving or deleting a folder takes both kinds along - here, and on your other PC, where the same
+folders are kept (see *What Automatic sync touches*); the folder you put a game in is never changed from there.
+Cards are dragged the same way from any view; the two views take no drop. A game added
+with **Add game** — by dropping its executable or its folder on the page too — turns the page to *Installed*, from
+any view or folder. **Add to library** on a Not installed card leaves the view where it is and redraws it: the title
+leaves *Not installed*, and in *All games* or a folder its card becomes an installed one. The views are not folders:
+none is stored in the library's folders or in a game's category, so nothing of them travels to another PC.
 
 <details>
 <summary><strong>What the card is, and when it is written</strong></summary>
@@ -3148,7 +3206,7 @@ Every setting that has a default, by name.
 | `backup_verify_interval_days` | 7 | How often that check runs |
 | `self_checks` | true | Run the data-integrity checks automatically |
 | `self_checks_frequency` | 7 | Days between automatic runs (the manual ⚕️ on the Backups page runs the same list on demand) |
-| `auto_export_config_enabled` | true | "Automatic sync" of the library and settings. On (greyed out in Settings until a sync provider is connected): the encrypted config pack on the sync provider is pushed whenever the library or the settings change (no timer), and the file there is checked after every game sync, so the PCs stay in step; titles another PC added are brought in without a question, and only a conflict asks. Off: nothing runs by itself; the config is exchanged on request - manually, on first connecting the provider, when saves are downloaded (that only looks), or when a sync runs into a conflict with another PC's. Either way, before a push or before syncing a game another PC merged, the file there is looked at, and if it is not the one this PC last wrote or read you choose: import it (its merges are made here too; the paths of games you already have are never touched), keep this library apart (a config file of its own, cloud folders of their own for the titles in conflict), or not now |
+| `auto_export_config_enabled` | true | "Automatic sync" of the library and settings. On (greyed out in Settings until a sync provider is connected): the encrypted config pack on the sync provider is pushed whenever the library or the settings change (no timer), and the file there is checked after every game sync, so the PCs stay in step; the other PC's rules and game details are brought in without a question, and only a conflict asks. A title only the other PC's library has is never added to this one - a game is in the library only where it is installed - and one that is Not installed here stays so, its card beside the saves brought up to date. Off: nothing runs by itself; the config is exchanged on request - manually, on first connecting the provider, when saves are downloaded (that only looks), or when a sync runs into a conflict with another PC's. Either way, before a push or before syncing a game another PC merged, the file there is looked at, and if it is not the one this PC last wrote or read you choose: import it (its merges are made here too; the paths of games you already have are never touched), keep this library apart (a config file of its own, cloud folders of their own for the titles in conflict), or not now |
 | `page_sizes` | per list | Items per page for library, backups, save editor, reviews (presets 10 / 20 / 50, or custom) |
 | `backup_archives_too` | true | Include archives — save folders added by hand, with no game in the library — in Backup All and Sync All |
 | `sync_timeout` | 120s | How long a single cloud operation may take before it is abandoned (10–600) |

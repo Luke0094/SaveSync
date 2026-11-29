@@ -958,8 +958,12 @@ class CloudFlowsMixin:
         get_library().update_game_fields(game_id, cloud_metadata=cloud_meta)
 
 
-    def _restore_after_cloud_download(self, game_id: str):
+    def _restore_after_cloud_download(self, game_id: str, from_other_machine: bool = False):
         """Apply the most recently downloaded cloud backup to the game's save directory.
+
+        *from_other_machine*: "Keep cloud" in a divergence - the save to play on is the other machine's newest, not
+        the newest of all: this machine's own may be newer, and may be up there already (a divergence found while it
+        was being published, see SyncProvider.sync_backups).
 
         Flow:
           1. Find the most recent local backup for this game (just synced-down).
@@ -1016,6 +1020,15 @@ class CloudFlowsMixin:
             return
 
         latest = max(backups, key=lambda b: b.created_dt)
+        if from_other_machine:
+            try:
+                from core.machine import get_machine_id
+                _me = get_machine_id()
+                _theirs = [b for b in backups if b.machine_id and b.machine_id != _me]
+                if _theirs:
+                    latest = max(_theirs, key=lambda b: b.created_dt)
+            except Exception:
+                logger.debug("could not pick the other machine's newest backup", exc_info=True)
 
         # Backup-before-download: restoring writes the downloaded archive
         # OVER the live save folder, so any local-only progress must be
@@ -1495,7 +1508,8 @@ class CloudFlowsMixin:
                     pass
                 if result.success:
                     from PySide6.QtCore import QTimer
-                    QTimer.singleShot(300, lambda: self._restore_after_cloud_download(entry.id))
+                    QTimer.singleShot(300, lambda: self._restore_after_cloud_download(
+                        entry.id, from_other_machine=True))
 
             orch.sync_finished.connect(_on_cloud_sync_done)
             orch.sync_game(

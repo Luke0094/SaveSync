@@ -1351,7 +1351,7 @@ class SyncPage(PageScrollMixin, QWidget, ThemedMixin):
         parsed, info = self._cloud_import_results.popleft()
         if not parsed:
             return
-        from core.config_transfer import preview_import, apply_import, mark_cloud_config_imported
+        from core.config_transfer import preview_import, apply_import_chosen, mark_cloud_config_imported
         preview = preview_import(parsed)
 
         if preview.get("is_identical"):
@@ -1365,7 +1365,7 @@ class SyncPage(PageScrollMixin, QWidget, ThemedMixin):
 
         def _do_apply(settings, library, creds, strategy):
             try:
-                result = apply_import(parsed, settings, library, creds, strategy)
+                result = apply_import_chosen(parsed, settings, library, creds, strategy)
                 if info:
                     mark_cloud_config_imported(info["remote_meta"])
                 if result.get("credentials_skipped_machine"):

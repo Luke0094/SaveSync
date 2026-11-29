@@ -20,7 +20,7 @@ from i18n import t
 from ui.helpers import PageScrollMixin, lock_min_size, safe_widget as _safe, scaled
 from ui.styles.theme import palette, ThemedMixin
 
-from ui.widgets.library_folders import FolderTree, MenuCombo, NOT_INSTALLED, _clean_tag_display
+from ui.widgets.library_folders import FolderTree, MenuCombo, NOT_INSTALLED, ALL_GAMES, VIEW_PATHS, _clean_tag_display
 from ui.widgets.game_items import GameCard, GameRow, _display_sync_status, library_card_size
 from ui.widgets.page_size import (
     PageSizeCombo, SCOPE_LIBRARY, guarded_render, page_size)
@@ -147,6 +147,7 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
     sync_requested     = Signal(str)
     launch_requested   = Signal(str)
     review_provisional_requested = Signal(str)
+    review_details_requested = Signal(str)      # "values not in sync": another PC's details to pick from
     cheats_requested   = Signal(str)
     # The "Not installed" view (core.archive_games): its cards ask for their card to be edited, or for the
     # game to be put back into the library.
@@ -572,10 +573,14 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
 
         self._cards.clear()
         lib = get_library()
-        if self._showing_archive():
+        if self._showing_archive() or self._showing_all_games() or self._showing_folder():
             # Not installed: the games whose saves are archived but that are not in the library, from their cards
             # beside the saves. The whole page - chips, filters, search, sort - works on them, and on nothing else:
-            # they are never counted with the library's own.
+            # they are never counted with the library's own. All games: those and the library's own in one list,
+            # so a title is searched (and filtered by its chips) once, wherever it is - each card still what it
+            # is, a Not installed one with "Add to library" (see _make_card). A folder: a collection the player
+            # made, which may hold games not installed yet (filed there by hand, see file_archived) - both kinds
+            # are read, and the folder filter below keeps its own.
             try:
                 from core.archive_games import archived_games
                 archived = archived_games()
@@ -584,6 +589,8 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
                 archived = []
             self._archived = {a.entry.id: a for a in archived}
             all_games = [a.entry for a in archived]
+            if self._showing_all_games() or self._showing_folder():
+                all_games = lib.all_games() + all_games
         else:
             self._archived = {}
             all_games = lib.all_games()
@@ -631,7 +638,7 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
 
         # Apply folder filter from sidebar
         folder_filter = self._folder_tree._selected_path
-        if folder_filter and folder_filter not in ("__all__", NOT_INSTALLED):
+        if folder_filter and folder_filter != "__all__" and folder_filter not in VIEW_PATHS:
             games = [g for g in games if g.category == folder_filter
                      or g.category.startswith(folder_filter + "/")]
 
@@ -905,7 +912,7 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
             return w
         for sig in ("backup_requested","restore_requested","remove_requested",
                     "edit_requested","sync_requested","launch_requested",
-                    "review_provisional_requested", "cheats_requested"):
+                    "review_provisional_requested", "review_details_requested", "cheats_requested"):
             getattr(w, sig).connect(getattr(self, sig))
         w.detail_requested.connect(self._on_detail_requested)
         try:
@@ -928,20 +935,88 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
         tree = getattr(self, "_folder_tree", None)
         return bool(tree) and tree._selected_path == NOT_INSTALLED
 
+    def file_archived(self, game_id: str, category: str) -> None:
+        """A Not installed card dropped on a folder (or picked in "Move to folder"): its folder goes on its card
+        beside the saves (core.archive_games.file_archived), and the view is drawn again."""
+        archived = self._archived.get(game_id)
+        if archived is None:
+            return
+        try:
+            from core.archive_games import file_archived
+            changed = file_archived(archived, category)
+        except Exception:
+            logger.exception("Library: a Not installed game could not be filed in a folder")
+            return
+        if changed:
+            self._rebuild_view()
+
+    def _on_config_key_changed(self, key: str, _value=None) -> None:
+        if key == "library_folders" and not getattr(self, "_folders_check_queued", False):
+            self._folders_check_queued = True
+            QTimer.singleShot(0, self._check_folders)      # (one look for a burst of writes, on the GUI thread)
+
+    def _check_folders(self) -> None:
+        """The folders in the configuration are not the ones the sidebar drew (it redraws itself after its own
+        edits, so this is a change from elsewhere): folders_changed."""
+        self._folders_check_queued = False
+        tree = getattr(self, "_folder_tree", None)
+        if tree is None:
+            return
+        from ui.widgets.library_folders import _flatten_folders
+        from core.config_manager import get_config
+        if _flatten_folders(get_config().get("library_folders", []) or []) != getattr(tree, "_built_folders", None):
+            self.folders_changed()
+
+    def folders_changed(self) -> None:
+        """The folders were changed from elsewhere (another PC's, core.folder_tree): the sidebar is drawn again, and a
+        folder on screen that is gone - deleted there, or renamed (its games moved with it) - gives way to Installed."""
+        tree = getattr(self, "_folder_tree", None)
+        if tree is None:
+            return
+        path = tree._selected_path
+        if path and path != "__all__" and path not in VIEW_PATHS:
+            from ui.widgets.library_folders import _flatten_folders
+            from core.config_manager import get_config
+            if path not in {p for p, _c, _d in _flatten_folders(get_config().get("library_folders", []) or [])}:
+                tree._selected_path = "__all__"
+        tree.rebuild()
+        self._rebuild_view()
+
+    def show_installed(self) -> None:
+        """Turn the sidebar to Installed - where a game just added is (Add game, an executable or a folder dropped on
+        the page): from All games, Not installed or a folder, the player sees the card they made."""
+        tree = getattr(self, "_folder_tree", None)
+        if tree is not None and tree._selected_path != "__all__":
+            tree._on_row_clicked("__all__")
+
+    def _showing_all_games(self) -> bool:
+        """The All games view is on screen: the library's games and the Not installed ones together."""
+        tree = getattr(self, "_folder_tree", None)
+        return bool(tree) and tree._selected_path == ALL_GAMES
+
+    def _showing_folder(self) -> bool:
+        """One of the player's folders is on screen (not Installed, nor a view): a collection, which may hold Not
+        installed games beside the installed ones."""
+        tree = getattr(self, "_folder_tree", None)
+        path = tree._selected_path if tree else ""
+        return bool(path) and path != "__all__" and path not in VIEW_PATHS
+
     def archived_game(self, game_id: str):
         """The ArchivedGame behind a Not installed card, or None."""
         return self._archived.get(game_id)
 
     def refresh_archived(self) -> None:
         """A not installed game's card was edited: the view reads the cards again."""
-        if self._showing_archive():
+        if self._showing_archive() or self._showing_all_games() or self._showing_folder():
             self._rebuild_view()
 
     def _view_games(self) -> list:
-        """What the sidebar's chips are read from: the archived games in the Not installed view, the library's
-        otherwise."""
+        """What the sidebar's chips are read from: the archived games in the Not installed view, both in All games
+        and in a folder, the library's otherwise."""
         if self._showing_archive():
             return [a.entry for a in self._archived.values()]
+        if self._showing_all_games() or self._showing_folder():
+            return get_library().all_games() + [a.entry for a in self._archived.values()]
         return get_library().all_games()
 
     def _connect_library(self):
@@ -950,6 +1025,13 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
         lib.game_updated.connect(self._on_game_updated)
         lib.game_removed.connect(self._on_game_removed)
         lib.bulk_finished.connect(self._on_bulk_finished)
+        # The folders changed by something other than the sidebar - another PC's, taken in by the sync or by an
+        # import (core.folder_tree): heard from the configuration itself, wherever the change came from.
+        try:
+            from core.config_manager import get_config
+            get_config().config_changed.connect(self._on_config_key_changed)
+        except Exception:
+            pass
         # Update playing badges when monitor fires
         try:
             from core.monitor import get_monitor
@@ -1050,7 +1132,7 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
             if tags_changed:
                 self._refresh_tag_sidebar()
             elif languages_changed:
-                self._update_language_sidebar(get_library().all_games())
+                self._update_language_sidebar(self._view_games())   # (All games: the Not installed ones' too)
         else:
             queue = getattr(self, "_insert_queue", None)
             if queue:
@@ -1202,8 +1284,10 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
         elif criterion == "playtime":
             result = sorted(games, key=lambda g: g.playtime_seconds, reverse=True)
         elif criterion == "status":
-            order = {"ambiguous": 0, "review_pending": 1, "conflict": 2, "pending": 3, "local_only": 4, "synced": 5, "cloud_only": 6, "no_saves": 7, "provisional": 8}
-            result = sorted(games, key=lambda g: order.get(_display_sync_status(g), 9))
+            # (each state its own place: "values not in sync" after the syncs waiting, before the calm states)
+            order = {"ambiguous": 0, "review_pending": 1, "conflict": 2, "pending": 3, "details": 4, "local_only": 5,
+                     "synced": 6, "cloud_only": 7, "no_saves": 8, "provisional": 9}
+            result = sorted(games, key=lambda g: order.get(_display_sync_status(g), 10))
         elif criterion == "last_backup":
             result = sorted(games, key=lambda g: g.last_backed_up or "", reverse=True)
         elif criterion == "last_played":

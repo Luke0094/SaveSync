@@ -122,6 +122,25 @@ CRASH_HANDLER_STEMS = expand_stems({
     "bugsplat", "sentry",
 })
 
+# The same programs by what their NAME says, wherever it says it. Every engine, browser and launcher ships its own,
+# named after itself - "UnityCrashHandler64", "BraveCrashHandler64", "CrashReportClient" (Unreal), "crashpad_handler",
+# "RiotClientCrashHandler", "steamerrorreporter" - so a list of whole names was always one program behind (each new
+# one was offered as a game, then answered "don't show again" by hand). A name that holds one of these words, with
+# its separators taken out (see normalize_stem), is a crash reporter. Nothing a player plays is called that; one the
+# player wants followed anyway is added to the library, and a program of the library is followed whatever its name
+# (core.monitor).
+CRASH_NAME_TOKENS = (
+    "crashhandler", "crashreport", "crashpad", "crashhelper", "crashsender", "crashupload", "crashdump",
+    "crashmonitor", "crashsvc", "crashservice", "errorreporter", "bugreporter", "bugsplat",
+)
+
+
+def is_crash_handler_name(name: str) -> bool:
+    """*name* (an exe name or stem, any spelling) is a crash reporter's: see CRASH_NAME_TOKENS."""
+    stem = Path(name or "").stem if str(name or "").lower().endswith(".exe") else (name or "")
+    n = normalize_stem(stem)
+    return bool(n) and any(tok in n for tok in CRASH_NAME_TOKENS)
+
 # Anti-cheat services. Installed BESIDE the game, often in the game's own
 # install directory or a subfolder of it, and running for the whole
 # session — unlike the crash handlers above, not necessarily small: a

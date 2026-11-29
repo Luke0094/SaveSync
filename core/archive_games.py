@@ -101,11 +101,14 @@ def read_record(folder: str) -> Optional[dict]:
 
 
 def write_card(folder: str, record: dict, *, installed: Optional[bool] = None,
-               exe_path: str = "") -> bool:
+               exe_path: str = "", relayed: Optional[dict] = None) -> bool:
     """Write *record* as the card in *folder*, and - when *installed* is given - this machine's line.
 
     Only beside saves that exist (the folder is the archive's, never made here). True when the file changed.
-    The other machines' lines are kept as they are: each machine speaks for itself."""
+    The other machines' lines are kept as they are: each machine speaks for itself - *relayed* ({machine id:
+    {"installed", "exe_path"}}) is another PC speaking for itself, read off the configuration file it wrote
+    (merge_into_cards); it never sets this machine's line. A line is sync bookkeeping, never shown: which PC it
+    is does not matter, only that it is not this one."""
     if not folder or not record:
         return False
     path = record_path(folder)
@@ -122,6 +125,15 @@ def write_card(folder: str, record: dict, *, installed: Optional[bool] = None,
                     "exe_path": exe_path or before.get("exe_path", "")}
             if {k: before.get(k) for k in line} != line:
                 machines[mid] = {**line, "seen_at": _now()}
+                mine_changed = True
+        for other, said in (relayed or {}).items():
+            if not other or other == mid:
+                continue
+            before = machines.get(other) or {}
+            line = {"installed": bool(said.get("installed")),
+                    "exe_path": str(said.get("exe_path", "") or "") or before.get("exe_path", "")}
+            if {k: before.get(k) for k in line} != line:
+                machines[other] = {**line, "seen_at": _now()}
                 mine_changed = True
         if not mine_changed and _canon(old.get("game")) == _canon(record):
             return False
@@ -242,8 +254,14 @@ def version_for(entry, card: Optional[dict] = None, save_paths=(), exe_paths=())
     the card, then the ones the machines ran it from - and, for a game whose backups never recorded a program,
     off the save folders those backups were taken from, which usually sit inside the release folder that
     carries it ("Title v1.05/Save")."""
-    candidates = [getattr(entry, "exe_path", "") or ""]
-    candidates += [(line or {}).get("exe_path", "") for line in ((card or {}).get("machines") or {}).values()]
+    lines = (card or {}).get("machines") or {}
+    mid = this_machine()
+    # (first the program of a PC where it is installed now: what is played there is the current release - the one
+    # this card had here is the one it was removed at)
+    candidates = [(line or {}).get("exe_path", "") for m, line in lines.items()
+                  if m != mid and (line or {}).get("installed")]
+    candidates += [getattr(entry, "exe_path", "") or ""]
+    candidates += [(line or {}).get("exe_path", "") for line in lines.values()]
     candidates += list(exe_paths)
     # (a version typed by hand in Add/Edit, for one of those programs - or for the game itself, with none)
     from core.library import manual_version
@@ -365,6 +383,132 @@ def entry_to_restore(archived: ArchivedGame):
     e.cloud_metadata = {}
     e.pending_local_wins = False
     return e
+
+
+# What a card takes from the PC where the game is installed, whenever that PC has a value: the details of the game,
+# which that PC - the one playing it - holds at their newest. Never a path, the program, the backup folder, nor
+# what each PC counts for itself (playtime, last played: joined as for a library game, config_transfer._merge_game).
+# Not the folder (category): which collection a game sits in here is this PC's own arrangement - a Not installed game
+# may be filed in one by hand (file_archived) - so the other PC's fills it only while it is empty (_merge_game).
+_THEIRS_FIELDS = ("description", "developer", "release_year", "store_url", "info_source", "engine", "appid")
+
+
+def _take_theirs(entry, gd: dict) -> None:
+    """*entry* (a Not installed card) brought up to date from *gd*, the entry of a PC where the game is installed."""
+    from core.config_transfer import _merge_game
+    _merge_game(entry, gd, "keep_local", machine_paths=False)       # (playtime, last played, histories, reviews...)
+    name = str(gd.get("name", "") or "").strip()
+    if name and name != entry.name:
+        history = list(entry.name_history or [])
+        for n in (entry.name, name):
+            if n and n not in history:
+                history.append(n)
+        entry.name_history = history
+        entry.name = name
+    for field_name in _THEIRS_FIELDS:
+        value = gd.get(field_name)
+        if value not in (None, "", [], {}):
+            setattr(entry, field_name, value)
+    if gd.get("tags"):
+        entry.tags = list(dict.fromkeys(str(x) for x in gd["tags"] if x))
+    if gd.get("languages"):
+        from core.library import normalize_languages
+        entry.languages = normalize_languages(list(gd["languages"]))
+    overrides = gd.get("version_overrides")
+    if isinstance(overrides, dict) and overrides:
+        mine = dict(entry.version_overrides or {})
+        mine.update({p: str(v).strip()[:80] for p, v in overrides.items()
+                     if isinstance(p, str) and isinstance(v, str) and v.strip()})
+        entry.version_overrides = mine
+    theirs = [r for r in (gd.get("reviews") or []) if isinstance(r, dict)]
+    if theirs:
+        from core.library import review_identity
+        ids = {review_identity(r) for r in theirs}
+        entry.reviews = theirs + [r for r in (entry.reviews or [])
+                                  if isinstance(r, dict) and review_identity(r) not in ids]
+
+
+def merge_into_cards(game_dicts, machine_id: str = "") -> int:
+    """Another PC's library entries (core.config_sync) that are NOT in this library. Each one this PC has only in its
+    archive - Not installed here - is installed on that PC, which plays it: its card beside the saves takes that PC's
+    details without a question (_take_theirs - title, description, tags, languages, version typed by hand...; no
+    path), and gets that PC's line (*machine_id*: installed, the program it runs from there - which is where the card's
+    version is read, see version_for). Installed is a fact about one computer, so the game stays Not installed here:
+    nothing is added to the library, and this machine's line is left as it is. A card whose line says that PC has
+    the game, for a title its library no longer has, has the line turned to not installed. A title with no archive
+    here is left alone. Matched by title, through both sides' earlier titles too. How many cards changed."""
+    from core.launch_trust import is_unc_path
+    by_name: dict = {}
+    for gd in game_dicts or []:
+        name = str((gd or {}).get("name", "") or "").strip().casefold()
+        if name:
+            by_name.setdefault(name, gd)
+    for gd in game_dicts or []:                    # (an earlier title of theirs: after the current ones)
+        for old in (gd or {}).get("name_history") or []:
+            key = str(old or "").strip().casefold()
+            if key:
+                by_name.setdefault(key, gd)
+    mid = this_machine()
+    changed = 0
+    for a in archived_games():
+        names = [a.entry.name or "", *(getattr(a.entry, "name_history", None) or [])]
+        gd = next((by_name[n.strip().casefold()] for n in names if n and n.strip().casefold() in by_name), None)
+        lines = (a.card or {}).get("machines") or {}
+        if gd is None:
+            # not in that PC's library: if its line says it is, it is not any more
+            if machine_id and (lines.get(machine_id) or {}).get("installed"):
+                changed += bool(write_card(a.folder, record_of(a.entry),
+                                           relayed={machine_id: {"installed": False}}))
+            continue
+        entry = copy.deepcopy(a.entry)
+        try:
+            _take_theirs(entry, gd)
+        except Exception:
+            logger.debug(f"Card of {a.entry.name!r} not brought up to date", exc_info=True)
+            continue
+        exe = str(gd.get("exe_path", "") or "")
+        relayed = ({machine_id: {"installed": True, "exe_path": "" if is_unc_path(exe) else exe}}
+                   if machine_id else None)
+        record = record_of(entry)
+        if a.card is None and _canon(record) == _canon(record_of(a.entry)) and not relayed:
+            continue                    # (nothing new: a folder with no card is not given one for nothing)
+        if lines.get(mid) is None and a.exe_trusted:
+            # A first line for this machine: what the backups made here said - the game is not installed, and the
+            # program it ran from here is still the one "Add to library" puts back.
+            wrote = write_card(a.folder, record, installed=False, exe_path=a.entry.exe_path or "", relayed=relayed)
+        else:
+            wrote = write_card(a.folder, record, relayed=relayed)
+        changed += bool(wrote)
+    if changed:
+        logger.info(f"Not installed game cards brought up to date from another PC's library: {changed}")
+    return changed
+
+
+def file_archived(archived: ArchivedGame, category: str) -> bool:
+    """Put a Not installed game in a folder of the Library's sidebar - a collection may hold games not installed yet -
+    or out of every folder with "". Written on its card beside the saves, where a library game keeps it in its
+    entry; the folder views show it beside the installed ones. This machine's line is left as it is (one first made
+    for a game with no card yet says what its backups said, as merge_into_cards does). True when the card changed."""
+    entry = copy.deepcopy(archived.entry)
+    entry.category = category or ""
+    record = record_of(entry)
+    if ((archived.card or {}).get("machines") or {}).get(this_machine()) is None and archived.exe_trusted:
+        return write_card(archived.folder, record, installed=False, exe_path=archived.entry.exe_path or "")
+    return write_card(archived.folder, record)
+
+
+def move_archived_folder(old_path: str, new_path: str) -> int:
+    """A folder of the sidebar renamed or moved (*new_path*: where it is now) or deleted (*new_path* ""): the Not
+    installed games filed in it, or in a folder below it, follow it - as the library's games do - or come out of
+    every folder. How many cards changed."""
+    if not old_path:
+        return 0
+    changed = 0
+    for a in archived_games():
+        cat = a.entry.category or ""
+        if cat == old_path or cat.startswith(old_path + "/"):
+            changed += bool(file_archived(a, (new_path + cat[len(old_path):]) if new_path else ""))
+    return changed
 
 
 def save_archived(archived: ArchivedGame, edited) -> bool:

@@ -26,6 +26,7 @@ The player decides with one of: import (the other PC's library is added, the mer
 keep this PC's library apart (its configuration goes to a file of its own and the titles in conflict get
 cloud folders of their own, so nothing is mixed), or not now.
 """
+import copy
 import hashlib
 import json
 import logging
@@ -161,6 +162,155 @@ def find_remote_merges(parsed: dict) -> list:
     return out
 
 
+# ── details of the games both libraries have ─────────────────────────────────
+# A detail only the other PC has fills the empty field here (config_transfer._merge_game). A value both have and that
+# differs is not chosen for the player: the game's card says "values not in sync" and its menu opens the chip window
+# (the web search's) to pick. These are the fields that window offers, by their name in a library entry -> its own.
+DETAIL_FIELDS = {"description": "description", "developer": "developer", "release_year": "year"}
+
+
+def _detail_value(value) -> str:
+    return str(value or "").strip()
+
+
+def _detail_hash(value) -> str:
+    return hashlib.sha256(_detail_value(value).encode("utf-8")).hexdigest()[:16]
+
+
+def entry_sig(gd: dict) -> str:
+    """A short fingerprint of what another PC's library entry says, less what changes on its own (playtime...)."""
+    d = {k: v for k, v in (gd or {}).items() if k not in _VOLATILE_GAME_FIELDS}
+    return hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+
+
+def _game_sig(entry) -> str:
+    d = {k: v for k, v in entry.to_dict().items() if k not in _VOLATILE_GAME_FIELDS}
+    return json.dumps(d, sort_keys=True, default=str)
+
+
+def _matched(parsed: dict) -> list:
+    """[(this library's entry, the other PC's entry dict)] for the titles both have - by title, as an import matches."""
+    from core.library import get_library
+    by_name = {}
+    for g in get_library().all_games():
+        by_name.setdefault(g.name.casefold(), g)
+    out = []
+    for gd in (parsed or {}).get("library", []) or []:
+        g = by_name.get(str(gd.get("name", "") or "").casefold())
+        if g is not None:
+            out.append((g, gd))
+    return out
+
+
+def _differing(entry, gd: dict, kept: dict) -> dict:
+    """{field: the other PC's value} where both have a value and they differ - less what the player kept."""
+    out = {}
+    for name in DETAIL_FIELDS:
+        mine, theirs = _detail_value(getattr(entry, name, "")), _detail_value(gd.get(name))
+        if mine and theirs and mine != theirs and kept.get(name) != _detail_hash(theirs):
+            out[name] = theirs
+    return out
+
+
+def details_news(parsed: dict) -> bool:
+    """Does the other PC's file say something about the games both libraries have that this one has not taken in -
+    a detail missing here, or a differing value not already waiting for the player? (What changes on its own -
+    playtime, last played - is not news by itself; it comes in with the next import.)"""
+    from core.config_manager import get_config
+    from core.config_transfer import _merge_game
+    known = get_config().get("config_sync_details", {}) or {}
+    matched = _matched(parsed)
+    for g, gd in matched:
+        probe = copy.deepcopy(g)
+        try:
+            _merge_game(probe, gd, "keep_local", machine_paths=False)
+        except Exception:
+            continue
+        if _game_sig(probe) != _game_sig(g):
+            return True
+        rec = known.get(g.id) or {}
+        # (what the card says must be what the file says: a value newly differing, changed - or no longer differing,
+        # the other PC having taken this one's, which must take the card's notice away)
+        if (rec.get("fields") or {}) != _differing(g, gd, rec.get("kept") or {}):
+            return True
+    # a notice about a game that PC no longer has: nothing to pick from any more
+    ids = {g.id for g, _gd in matched}
+    machine_id = str(parsed.get("machine_id", "") or "")
+    return any((rec or {}).get("fields") and str((rec or {}).get("machine_id", "")) == machine_id and gid not in ids
+               for gid, rec in known.items())
+
+
+def record_details(parsed: dict) -> dict:
+    """After an import: for each game both libraries have, the values that still differ from the other PC's (the
+    empty ones were filled by the import) are kept for its card to show. A game whose values agree now is let go,
+    and so is one that PC no longer has, or this library no longer has.
+    {"new": ids whose notice is new or says something new, "changed": ids whose card must be drawn again}."""
+    from core.config_manager import get_config
+    from core.library import get_library
+    cfg = get_config()
+    before = cfg.get("config_sync_details", {}) or {}
+    known = dict(before)
+    machine = str(parsed.get("machine_name", "") or "")
+    machine_id = str(parsed.get("machine_id", "") or "")
+    matched_ids = set()
+    for g, gd in _matched(parsed):
+        matched_ids.add(g.id)
+        rec = dict(known.get(g.id) or {})
+        kept = dict(rec.get("kept") or {})
+        diff = _differing(g, gd, kept)
+        # (a kept value the other PC has since changed is no answer any more)
+        kept = {f: h for f, h in kept.items() if h == _detail_hash(gd.get(f))}
+        if diff:
+            known[g.id] = {"machine": machine, "machine_id": machine_id, "fields": diff, "kept": kept}
+        elif kept:
+            known[g.id] = {"machine": machine, "machine_id": machine_id, "fields": {}, "kept": kept}
+        else:
+            known.pop(g.id, None)
+    lib_ids = get_library().all_game_ids()
+    for gid in list(known):
+        rec = known[gid] or {}
+        if gid not in lib_ids or (str(rec.get("machine_id", "")) == machine_id and gid not in matched_ids):
+            known.pop(gid, None)
+    cfg.set("config_sync_details", known)
+    old_fields = {gid: (rec or {}).get("fields") or {} for gid, rec in before.items()}
+    new_fields = {gid: (rec or {}).get("fields") or {} for gid, rec in known.items()}
+    changed = [gid for gid in set(old_fields) | set(new_fields) if old_fields.get(gid, {}) != new_fields.get(gid, {})]
+    return {"new": [gid for gid in changed if new_fields.get(gid)], "changed": changed}
+
+
+def pending_details(entry) -> dict:
+    """{field: the other PC's value} still waiting for the player on *entry* - a value since made equal here (an
+    edit, a search) is not waiting any more. Also {"machine": name} under the key "" when anything is."""
+    from core.config_manager import get_config
+    if entry is None:
+        return {}
+    rec = (get_config().get("config_sync_details", {}) or {}).get(getattr(entry, "id", "")) or {}
+    out = {f: v for f, v in (rec.get("fields") or {}).items()
+           if f in DETAIL_FIELDS and _detail_value(v) and _detail_value(v) != _detail_value(getattr(entry, f, ""))}
+    if out:
+        out[""] = str(rec.get("machine", "") or "")
+    return out
+
+
+def resolve_details(game_id: str, kept_fields) -> None:
+    """The player answered the card's "values not in sync": the fields in *kept_fields* keep this PC's value and are
+    not asked about again until the other PC's changes; the others were taken (or are equal now)."""
+    from core.config_manager import get_config
+    cfg = get_config()
+    known = dict(cfg.get("config_sync_details", {}) or {})
+    rec = dict(known.get(game_id) or {})
+    fields = dict(rec.get("fields") or {})
+    kept = dict(rec.get("kept") or {})
+    for f in kept_fields or []:
+        if f in fields:
+            kept[f] = _detail_hash(fields[f])
+    if kept:
+        known[game_id] = {**rec, "fields": {}, "kept": kept}
+    else:
+        known.pop(game_id, None)
+    cfg.set("config_sync_details", known)
+
+
 def _look(provider) -> Preflight:
     """The uncached look at the file on the provider (network)."""
     from core.config_manager import get_config
@@ -193,15 +343,31 @@ def _look(provider) -> Preflight:
             cfg.save()
         else:
             have = {g.name.casefold() for g in get_library().all_games()}
+            # (titles that other PC has and this one does not stay so - they are never added here - so the ones
+            # already taken in last time are not news: without this every file it wrote would be imported again)
+            # (...unless what that PC says of one has changed since: a card Not installed here takes it)
+            seen = (cfg.get("config_sync_not_here", {}) or {}).get(str(parsed.get("machine_id", "") or ""), {})
+            if not isinstance(seen, dict):
+                seen = {}               # (the first shape: titles only - each counts as changed once)
             pre.new_games = [str(gd.get("name", "")) for gd in parsed.get("library", [])
-                             if str(gd.get("name", "")).casefold() not in have]
+                             if str(gd.get("name", "")).casefold() not in have
+                             and seen.get(str(gd.get("name", "")).casefold()) != entry_sig(gd)]
             pre.merges = find_remote_merges(parsed)
             if pre.new_games or pre.merges:
                 pre.kind = "foreign"
                 return pre
-            # nothing to bring in: what differs is settings and details, which the next push carries
-            cfg.set("last_cloud_config_hash", remote_fingerprint(meta))
-            cfg.save()
+            theirs_now = {str(gd.get("name", "")).casefold() for gd in parsed.get("library", [])}
+            if details_news(parsed) or set(seen) - theirs_now or rules_news(parsed):
+                # details of games both libraries have (what this one lacks, or values that differ and are not
+                # waiting already), a title only that PC had and has since removed (a card here may still say it
+                # is installed there), or rules and Library folders it changed (a folder made, renamed, moved or
+                # deleted there - not to be made again by hand here): the caller takes them in - the file is
+                # marked then - or, with the switch off, lets them be
+                pre.kind = "details"
+            else:
+                # nothing to bring in: what differs is settings, which the next push carries
+                cfg.set("last_cloud_config_hash", remote_fingerprint(meta))
+                cfg.save()
     if pre.last_games >= 4 and pre.local_games * 2 < pre.last_games:
         pre.kind = "shrunk"
     return pre
@@ -264,17 +430,53 @@ def hold_for_game(provider, game_id: str) -> Optional[Preflight]:
 
 # ── the answers ──────────────────────────────────────────────────────────────
 
-def import_library(pre: Preflight, merge_pairs=None) -> dict:
-    """Bring the other PC's library here: titles this PC lacks are added (with only the paths that exist on this PC),
-    details of the ones it has are joined - and no path, executable or provider record of a game this PC already
-    has is touched, whether or not it exists right now (the same game may sit on D: there and on C: here) -
-    then the merges the player agreed to are made here too.
+def import_library(pre: Preflight, merge_pairs=None, _snapshot: bool = True) -> dict:
+    """Bring the other PC's library here: details of the titles this PC has are joined - and no path, executable or
+    provider record of a game this PC already has is touched, whether or not it exists right now (the same game may
+    sit on D: there and on C: here) - then the merges the player agreed to are made here too.
+
+    A title this PC's library lacks is never added: being in a library is being installed on that computer, which
+    the other PC cannot say for this one. One that is Not installed here (its saves in this PC's archive) stays so,
+    its card beside the saves taking that PC's details - the PC playing it has them newest - and its line
+    (installed there, the program: the card's version) without a question (core.archive_games.merge_into_cards); one this PC has never
+    seen is left out. It is put in this library by "Add to library" or by being run here, as any game is - and a game
+    removed here is not brought back by the other PC still having it.
+    Of the games both have, a detail missing here is filled; a value both have and that differs is left as it is and
+    recorded for the game's card, which offers the choice ("values not in sync", record_details).
     *merge_pairs*: [(keep_id, absorb_id)], default every merge found."""
     from core.config_transfer import apply_import, mark_cloud_config_imported
     from core.merge_cards import merge_cards
     pairs = list(merge_pairs) if merge_pairs is not None else [(m["keep_id"], m["absorb_id"]) for m in pre.merges]
     summary = apply_import(pre.parsed, import_settings=False, import_library=True, import_credentials=False,
-                           merge_strategy="keep_local", machine_paths=False)
+                           merge_strategy="keep_local", machine_paths=False, add_missing=False,
+                           _snapshot=_snapshot)
+    summary["cards_updated"] = 0
+    # What that PC has and this one does not, as of now: the next look does not count them as news (see _look).
+    try:
+        from core.config_manager import get_config
+        cfg = get_config()
+        not_here = dict(cfg.get("config_sync_not_here", {}) or {})
+        not_here[str(pre.parsed.get("machine_id", "") or "")] = {
+            str(gd.get("name", "")).casefold(): entry_sig(gd)
+            for gd in summary.get("not_in_library", []) if gd.get("name")}
+        cfg.set("config_sync_not_here", not_here)
+    except Exception:
+        logger.debug("titles not in this library not remembered", exc_info=True)
+    if summary.get("not_in_library") or pre.parsed.get("machine_id"):
+        # (with nothing of theirs missing here, still: a card saying that PC has a game it has since removed)
+        try:
+            from core.archive_games import merge_into_cards
+            summary["cards_updated"] = merge_into_cards(
+                summary.get("not_in_library") or [], machine_id=str(pre.parsed.get("machine_id", "") or ""))
+        except Exception:
+            logger.warning("Not installed game cards not updated from the other PC's library", exc_info=True)
+    # The details both have and that still differ: never chosen here - the card asks (see pending_details).
+    try:
+        rec = record_details(pre.parsed)
+        summary["details_new"], summary["details_changed"] = rec["new"], rec["changed"]
+    except Exception:
+        summary["details_new"], summary["details_changed"] = [], []
+        logger.warning("Differing game details not recorded", exc_info=True)
     summary["merged"], summary["merge_skipped"] = [], []
     for keep_id, absorb_id in pairs:
         out = merge_cards(keep_id, absorb_id)
@@ -313,10 +515,12 @@ def game_id_map(parsed: dict) -> dict:
     return out
 
 
-def import_rules(parsed: dict) -> dict:
+def import_rules(parsed: dict, dry_run: bool = False) -> dict:
     """Bring the other PC's rules here, joined with this PC's own (this PC's first; nothing is replaced, nothing
-    removed). Rules about a game follow it by title: the other PC's game ids mean nothing here. Returns
-    {setting: number of values added}."""
+    removed). Rules about a game follow it by title: the other PC's game ids mean nothing here. The Library's
+    folders are the exception: their whole structure is kept the same on both PCs - new folders and subfolders,
+    renames, moves, colours, deletions, the most recent change of each folder winning, the games moved along
+    (core.folder_tree). Returns {setting: number of values added}. *dry_run*: only says what would change."""
     from core.config_manager import get_config
     from core.merge_cards import _join
     cfg = get_config()
@@ -326,7 +530,8 @@ def import_rules(parsed: dict) -> dict:
 
     def put(key, value, before):
         if value != before:
-            cfg.set(key, value)
+            if not dry_run:
+                cfg.set(key, value)
             changed[key] = changed.get(key, 0) + 1
 
     for key in _RULE_LISTS:
@@ -334,11 +539,14 @@ def import_rules(parsed: dict) -> dict:
         add = [v for v in (theirs.get(key) or []) if v not in mine]
         if add:
             put(key, mine + add, mine)
-    mine = list(cfg.get("library_folders", []) or [])
-    have = {str(f.get("name", "")).casefold() for f in mine if isinstance(f, dict)}
-    add = [f for f in (theirs.get("library_folders") or []) if isinstance(f, dict) and str(f.get("name", "")).casefold() not in have]
-    if add:
-        put("library_folders", mine + add, mine)
+    from core import folder_tree
+    their_folders, their_marks = theirs.get(folder_tree.FOLDERS_KEY), theirs.get(folder_tree.DELETED_KEY)
+    if their_folders is not None or their_marks:
+        if dry_run:
+            if folder_tree.remote_changes(their_folders or [], their_marks or {}):
+                changed[folder_tree.FOLDERS_KEY] = 1
+        elif folder_tree.apply_remote(their_folders or [], their_marks or {}):
+            changed[folder_tree.FOLDERS_KEY] = 1
     for key in _RULE_ID_LISTS:
         mine = list(cfg.get(key, []) or [])
         add = [ids[g] for g in (theirs.get(key) or []) if g in ids and ids[g] not in mine]
@@ -371,9 +579,18 @@ def import_rules(parsed: dict) -> dict:
     new = {k: v for k, v in new.items() if v}
     if new != mine:
         put("rejected_process_matches", new, mine)
-    if changed:
+    if changed and not dry_run:
         cfg.save()
     return changed
+
+
+def rules_news(parsed: dict) -> bool:
+    """Does the other PC's file bring rules - or folders - this PC has not taken in?"""
+    try:
+        return bool(import_rules(parsed, dry_run=True))
+    except Exception:
+        logger.debug("rules not compared", exc_info=True)
+        return False
 
 
 def machine_tag() -> str:

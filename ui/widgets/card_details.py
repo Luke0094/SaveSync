@@ -132,11 +132,11 @@ class CardDetails(QObject):
         self._top, self._last = area_top, area_bottom
         self._hideable = list(hidden_while_shown)
         self._entry_of, self._pointer_pos, self._accent_of = entry_of, pointer_pos, accent_of
-        for w in self._hideable:
-            policy = w.sizePolicy()
-            policy.setRetainSizeWhenHidden(True)
-            w.setSizePolicy(policy)
+        # (their space is kept only while THIS hides them - see start/stop. Set for good on all of them, it
+        # also made a widget the card had hidden on its own keep its space: a Not installed card's hidden
+        # backup and sync buttons took room from "Add to library" from the first hover on)
         self._hidden: list = []
+        self._retained: dict = {}       # widget -> its own retain-size-when-hidden, put back by stop
         self._pages: list = []
         self._empty_key = None          # what was read to nothing (see start)
         self._idx = 0
@@ -210,6 +210,10 @@ class CardDetails(QObject):
         self._pages, self._idx = pages, 0
         self._hidden = [w for w in self._hideable if not w.isHidden()]
         for w in self._hidden:
+            policy = w.sizePolicy()
+            self._retained[w] = policy.retainSizeWhenHidden()
+            policy.setRetainSizeWhenHidden(True)
+            w.setSizePolicy(policy)
             w.setVisible(False)
         self._label.setText(pages[0])
         self._effect.setOpacity(1.0)
@@ -230,7 +234,11 @@ class CardDetails(QObject):
         self._label.hide()
         for w in self._hidden:
             w.setVisible(True)
+            policy = w.sizePolicy()
+            policy.setRetainSizeWhenHidden(self._retained.pop(w, False))
+            w.setSizePolicy(policy)
         self._hidden = []
+        self._retained.clear()
 
     def start_if_on_picture(self):
         """Start unless the pointer is on the box (a card entered from below, say)."""

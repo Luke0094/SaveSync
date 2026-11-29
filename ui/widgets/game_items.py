@@ -50,7 +50,7 @@ def library_card_size(host=None) -> tuple[int, int]:
 
 _IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".ico", ".avif"}
 
-STATUS_ICONS  = {"synced":"✓","pending":"⟳","conflict":"⚠","local_only":"💾","cloud_only":"☁","no_saves":"—","provisional":"◌","ambiguous":"❔","review_pending":"🔍","playing":"▶"}
+STATUS_ICONS  = {"synced":"✓","pending":"⟳","conflict":"⚠","local_only":"💾","cloud_only":"☁","no_saves":"—","provisional":"◌","ambiguous":"❔","review_pending":"🔍","details":"≠","playing":"▶"}
 
 # Each sort criterion's own "natural" direction — what its underlying
 # comparison already produces before any user-chosen reversal. Newest/most
@@ -70,6 +70,9 @@ _STATUS_PALETTE_KEY = {
     # "warning" color as ambiguous: both need the player to actually look,
     # not just a quieter "provisional" note.
     "review_pending": "warning",
+    # Not a sync state either, and no warning: another PC has different values for this game's details (see
+    # _display_sync_status) - the quieter colour of "provisional", something to look at when there is time.
+    "details": "provisional",
     # Not a sync state: it REPLACES one for as long as a game is running.
     # See _display_sync_status.
     "playing": "accent",
@@ -80,7 +83,27 @@ def _status_color(status: str) -> str:
     key = _STATUS_PALETTE_KEY.get(status, "text_hint")
     return palette(key)
 
+# The states "values not in sync" may stand in for: the calm ones. A conflict, saves to confirm or review, an identity
+# to settle or a running game say more, and keep the badge.
+_DETAILS_OVER = frozenset({"synced", "pending", "local_only", "cloud_only", "no_saves"})
+
+
 def _display_sync_status(entry, playing: bool = False) -> str:
+    """The badge's bucket (_sync_display_bucket), or "details" in place of a calm one while another PC has
+    different values for the game's details and the player has not picked (core.config_sync.pending_details): the
+    card's menu then offers the chip window to pick them."""
+    status = _sync_display_bucket(entry, playing)
+    if status in _DETAILS_OVER:
+        try:
+            from core.config_sync import pending_details
+            if pending_details(entry):
+                return "details"
+        except Exception:
+            pass
+    return status
+
+
+def _sync_display_bucket(entry, playing: bool = False) -> str:
     """Sync-status bucket for display purposes (card badge, filters, sort).
 
     *playing* wins over everything. While a game is running the sync status
@@ -142,6 +165,15 @@ def _display_sync_status(entry, playing: bool = False) -> str:
     except Exception:
         pass
     return "no_saves"
+
+def _has_unsynced_details(entry) -> bool:
+    """Another PC has different values for *entry*'s details, not picked yet (whatever the badge shows)."""
+    try:
+        from core.config_sync import pending_details
+        return bool(pending_details(entry))
+    except Exception:
+        return False
+
 
 PLACEHOLDER_ICON = "🎮"
 
@@ -779,20 +811,32 @@ class _HoverSwapLabel(QLabel, ThemedMixin):
     no tooltip popup. Used for the card sync-status label and the list-view
     playtime label."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, hold_width: bool = False):
+        """*hold_width*: the hover text never asks the layout for more room than the normal one holds - it takes
+        what is free beside it, and when that is not enough it turns to its short form (then "…"). Without it a
+        longer hover text widened the label and pushed everything after it in the row (the list view's playtime:
+        status, play button and the rest slid right while the pointer was on it)."""
         super().__init__(parent)
         self._normal_text = ""
         self._normal_style = ""
         self._hover_text = ""
         self._hover_style = ""
+        self._hover_short = ""
         self._hovering = False
+        self._hold_width = hold_width
 
     def set_texts(self, normal_text: str, normal_style: str,
-                  hover_text: str = "", hover_style: str = ""):
+                  hover_text: str = "", hover_style: str = "", hover_short: str = ""):
         self._normal_text = normal_text
         self._normal_style = normal_style
         self._hover_text = hover_text
         self._hover_style = hover_style or normal_style
+        self._hover_short = hover_short
+        if self._hold_width:
+            # the least it takes is the normal text's width - measured in the normal style (its font size)
+            self.setStyleSheet(normal_style)
+            self.ensurePolished()
+            self.setMinimumWidth(self.fontMetrics().horizontalAdvance(normal_text) + 2 if normal_text else 0)
         self._apply(self._hovering)
 
     def _apply(self, hovering: bool):
@@ -800,9 +844,42 @@ class _HoverSwapLabel(QLabel, ThemedMixin):
         if hovering and self._hover_text:
             self.setText(self._hover_text)
             self.setStyleSheet(self._hover_style)
+            if self._hold_width:
+                # (the row lays the longer text out first - now, not at the next turn of the event loop, or the
+                # fit would read the old width - then it is fitted to the room it got)
+                host = self.parentWidget()
+                if host is not None and host.layout() is not None:
+                    host.layout().activate()
+                self._fit_hover()
         else:
             self.setText(self._normal_text)
             self.setStyleSheet(self._normal_style)
+
+    def _fit_hover(self):
+        """While hovered with *hold_width*: the hover text if it fits the label's width, else its short form,
+        else that cut short with "…"."""
+        try:
+            if not (self._hovering and self._hover_text):
+                return
+            fm = self.fontMetrics()
+            # (the label's own room: given its size hint, the text is exactly as wide - no margin taken off)
+            room = self.contentsRect().width() + 1
+            for text in (self._hover_text, self._hover_short):
+                if text and fm.horizontalAdvance(text) <= room:
+                    if self.text() != text:
+                        self.setText(text)
+                    return
+            text = fm.elidedText(self._hover_short or self._hover_text, Qt.TextElideMode.ElideRight,
+                                 max(0, self.contentsRect().width()))
+            if self.text() != text:
+                self.setText(text)
+        except RuntimeError:
+            pass                    # (the row went while the fit was queued)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._hold_width and self._hovering and self._hover_text:
+            self._fit_hover()
 
     def enterEvent(self, event):
         super().enterEvent(event)
@@ -860,8 +937,8 @@ class _GameItemMixin:
             tree.clear_drag_hover()
 
     def mouseMoveEvent(self, event):
-        if getattr(self, "_archived", False):
-            return          # not installed: not a library game, so no folder to file it into
+        # (a Not installed card is dragged too: a collection - a folder - may hold games not installed yet; its
+        # folder is kept on its card beside the saves, see _finish_drag)
         if not (event.buttons() & Qt.MouseButton.LeftButton) or not getattr(self, '_drag_start', None):
             return
         if not self._dragging:
@@ -949,12 +1026,21 @@ class _GameItemMixin:
         widget_under = QApplication.widgetAt(global_pos)
         while widget_under:
             if isinstance(widget_under, FolderRow):
+                from ui.widgets.library_folders import drop_target
+                path = drop_target(widget_under._path)     # (a folder, or Installed: out of its folder; a view: nothing)
+                if path is None:
+                    break
+                category = "" if path == "__all__" else path
+                if getattr(self, "_archived", False):
+                    # Not installed: no library entry - its folder is written on its card (the page knows where)
+                    page = self._find_library_page()
+                    if page is not None:
+                        page.file_archived(game_id, category)
+                    break
                 lib = get_library()
                 entry = lib.get_by_id(game_id)
-                from ui.widgets.library_folders import NOT_INSTALLED
-                if entry and widget_under._path != NOT_INSTALLED:     # (a view, not a folder to file into)
-                    path = widget_under._path
-                    entry.category = "" if path == "__all__" else path
+                if entry:
+                    entry.category = category
                     lib.update_game(entry)
                 break
             widget_under = widget_under.parentWidget()
@@ -972,12 +1058,13 @@ class _GameItemMixin:
             f"QMenu::item:selected{{background:{palette('accent')};color:{palette('accent_text')};}}"
         )
         if getattr(self, "_archived", False):
-            # Not installed: its card can be edited, the game put back, or its archive deleted - the rest is a
-            # library game's.
+            # Not installed: its card can be edited, filed in a folder (a collection may hold games not installed
+            # yet), the game put back, or its archive deleted - the rest is a library game's.
             menu.addAction(t("library.edit"), lambda: self.detail_requested.emit(self._entry.id))
             menu.addAction(t("overlay.add_to_library"),
                            lambda: self.add_to_library_requested.emit(self._entry.id))
             menu.addSeparator()
+            self._add_folder_submenu(menu)
             menu.addAction(t("library.delete_archived"),
                            lambda: self.remove_requested.emit(self._entry.id))
             return menu
@@ -991,6 +1078,9 @@ class _GameItemMixin:
         if _display_sync_status(self._entry) in ("provisional", "ambiguous"):
             menu.addAction(t("library.review_provisional"),
                             lambda: self.review_provisional_requested.emit(self._entry.id))
+        if _has_unsynced_details(self._entry):
+            menu.addAction(t("library.review_details"),
+                            lambda: self.review_details_requested.emit(self._entry.id))
         menu.addSeparator()
         self._add_folder_submenu(menu)
         menu.addAction(t("library.edit"),        lambda: self.edit_requested.emit(self._entry.id))
@@ -1055,6 +1145,12 @@ class _GameItemMixin:
                           lambda p=path: self._set_folder(p))
 
     def _set_folder(self, folder_path: str):
+        if getattr(self, "_archived", False):
+            # Not installed: its folder goes on its card beside the saves (see LibraryPage.file_archived)
+            page = self._find_library_page()
+            if page is not None:
+                page.file_archived(self._entry.id, folder_path)
+            return
         lib = get_library()
         entry = lib.get_by_id(self._entry.id)
         if entry:
@@ -1277,6 +1373,7 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
     launch_requested = Signal(str)
     detail_requested = Signal(str)
     review_provisional_requested = Signal(str)
+    review_details_requested = Signal(str)       # "values not in sync": pick from another PC's (MainWindow)
     cheats_requested = Signal(str)
     add_to_library_requested = Signal(str)    # a not installed game's card (see set_archived)
 
@@ -1958,6 +2055,7 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
     launch_requested = Signal(str)
     detail_requested = Signal(str)
     review_provisional_requested = Signal(str)
+    review_details_requested = Signal(str)       # "values not in sync": pick from another PC's (MainWindow)
     cheats_requested = Signal(str)
     add_to_library_requested = Signal(str)    # a not installed game's row (see set_archived)
 
@@ -2057,7 +2155,7 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
         # Playtime with a hover effect: total normally, most recent session's
         # duration while hovered (in-place text swap, no popup). Palette-derived
         # styles are (re)computed by _apply_playtime from _entry.
-        self._playtime_lbl = _HoverSwapLabel()
+        self._playtime_lbl = _HoverSwapLabel(hold_width=True)    # (its hover never pushes the row's buttons)
         self._playtime_lbl.setObjectName("game_meta")
         self._apply_playtime()
         meta.addWidget(self._played_lbl)
@@ -2259,6 +2357,8 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
             f"🕐 {pt}" if self._entry.playtime_seconds > 0 else "",
             f"color:{palette('text_muted')};font-size:{scaled(11, self)}px;",
             _pt_hover, _pt_hover_style,
+            # (when the row has no room for "Last session: …", the session alone)
+            hover_short=(f"▶ {self._entry.get_last_session_formatted()}" if _pt_hover else ""),
         )
 
     def refresh(self, entry: GameEntry):

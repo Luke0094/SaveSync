@@ -791,10 +791,14 @@ class EnrichmentMergeDialog(QDialog):
 
     _thumb_ready = Signal(str, bytes)   # image url, downloaded bytes
 
-    def __init__(self, model: dict, source_label_fn, parent=None):
+    def __init__(self, model: dict, source_label_fn, parent=None, show_back: bool = True, intro: str = ""):
+        """*show_back*: False where there is no candidate carousel to go back to (the other PC's values on a card,
+        see MainWindow._review_unsynced_details). *intro*: the text above the chips, instead of the search's."""
         super().__init__(parent)
         self._model = model
         self._src_label = source_label_fn
+        self._show_back = show_back
+        self._intro = intro
         self._field_groups: dict[str, _ChipGroup] = {}
         # field chip -> the source keys that offer that value (all of them,
         # when several agree on it)
@@ -1112,7 +1116,7 @@ class EnrichmentMergeDialog(QDialog):
         outer.setSpacing(8)
         outer.setContentsMargins(16, 14, 16, 14)
 
-        intro = QLabel(t('add_game.merge_intro'))
+        intro = QLabel(self._intro or t('add_game.merge_intro'))
         intro.setWordWrap(True)
         intro.setObjectName("enrich_intro")
         outer.addWidget(intro)
@@ -1254,11 +1258,12 @@ class EnrichmentMergeDialog(QDialog):
         outer.addWidget(scroll, 1)
 
         btn_row = QHBoxLayout()
-        back_btn = QPushButton(t('add_game.merge_back'))
-        back_btn.setMinimumWidth(scaled(120, self))
-        back_btn.setToolTip(t('add_game.merge_back_tooltip'))
-        back_btn.clicked.connect(lambda: self.done(self.RESULT_BACK))
-        btn_row.addWidget(back_btn)
+        if self._show_back:
+            back_btn = QPushButton(t('add_game.merge_back'))
+            back_btn.setMinimumWidth(scaled(120, self))
+            back_btn.setToolTip(t('add_game.merge_back_tooltip'))
+            back_btn.clicked.connect(lambda: self.done(self.RESULT_BACK))
+            btn_row.addWidget(back_btn)
         btn_row.addStretch()
         cancel_btn = QPushButton(t('common.cancel'))
         cancel_btn.setMinimumWidth(scaled(90, self))

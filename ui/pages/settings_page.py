@@ -2744,7 +2744,7 @@ class SettingsPage(PageScrollMixin, QWidget):
             warning_window_modal(self, t("settings.import_config"),
                                 t("settings.import_failed", error=str(e)[:200]))
             return
-        from core.config_transfer import preview_import, apply_import
+        from core.config_transfer import preview_import, apply_import_chosen
         preview = preview_import(parsed)
         if preview.get("is_identical"):
             self._saved_lbl.setStyleSheet(f"color: {palette('text_muted')};")
@@ -2756,7 +2756,7 @@ class SettingsPage(PageScrollMixin, QWidget):
 
         def _do_import(settings, library, creds, strategy):
             try:
-                result = apply_import(parsed, settings, library, creds, strategy)
+                result = apply_import_chosen(parsed, settings, library, creds, strategy)
                 self._load()
                 self.hotkeys_reload.emit()
                 msg = t("settings.import_success",
@@ -2810,7 +2810,7 @@ class SettingsPage(PageScrollMixin, QWidget):
                          "SaveSync Config (*.savesync)")
         if not path:
             return
-        from core.config_transfer import import_config_from_file, preview_import, apply_import
+        from core.config_transfer import import_config_from_file, preview_import, apply_import_chosen
         try:
             parsed = import_config_from_file(Path(path))
         except ValueError:
@@ -2828,7 +2828,7 @@ class SettingsPage(PageScrollMixin, QWidget):
 
         def _do_import(settings, library, creds, strategy):
             try:
-                result = apply_import(parsed, settings, library, creds, strategy)
+                result = apply_import_chosen(parsed, settings, library, creds, strategy)
                 self._load()
                 self.hotkeys_reload.emit()
                 msg = t("settings.import_success",
