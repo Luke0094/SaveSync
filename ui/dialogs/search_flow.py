@@ -1686,6 +1686,7 @@ class SearchFlowMixin:
                           if not _re.search(r"/search\b|[?&](?:q|s|query|keywords?)=", u_, _re.IGNORECASE)), walls[0])
         self._wall_url = url
         self._wall_lbl.setText(t("browser_check.wall_row", site=site))
+        self._wall_lbl.setToolTip(t("browser_check.privacy_note"))
         row.setVisible(True)
         self._wall_btn.start()
 
@@ -1815,6 +1816,7 @@ class _UrlFetchDialog(QDialog):
             return
         self._manual_btn.stop()
         self._fetch_btn.setEnabled(False)
+        self._fetch_btn.setText(t('add_game.fetch_url_waiting'))     # (until the page is there - or the check over)
         self._edit.setEnabled(False)
         self._status.setText(t('browser_check.verifying') if approved else t('add_game.searching'))
         self._status.setStyleSheet("")  # restore #dialog_status
@@ -1842,6 +1844,7 @@ class _UrlFetchDialog(QDialog):
     def _on_done(self, info, error):
         from core.game_api import UrlFetchError
         self._fetch_btn.setEnabled(True)
+        self._fetch_btn.setText(t('add_game.fetch_url_go'))
         self._edit.setEnabled(True)
         if info is not None and getattr(info, 'name', ''):
             self.info = info

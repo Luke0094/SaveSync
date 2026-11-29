@@ -125,6 +125,11 @@ def session(approved: bool = False, owner=None):
         _end_session(s)
 
 
+def current_session():
+    """The search session this thread is running in (see session()), or None."""
+    return getattr(_local, "session", None)
+
+
 def _end_session(s: Session) -> None:
     global _reader
     with _state_lock:
@@ -153,11 +158,96 @@ def shutdown() -> None:
     abort()
     with _state_lock:
         r, _reader = _reader, None
+        p = _passing                     # (read under the lock it is set under: see _pass_check)
     if r is not None:
         r.close()
-    p = _passing
     if p is not None:
         _close_gracefully(p)
+
+
+def clear_data() -> str:
+    """Settings' "Clear SaveSync's browser data": SaveSync's own browser profiles deleted, for every kind of browser -
+    the checks passed, the sign-ins, the cookies and history of the sites verified by hand. The user's own browser is
+    never touched (profile_dir). What came of it:
+      "cleared" - deleted;  "empty" - there was nothing to delete;
+      "busy"    - a browser of this is open on them right now (a check being passed, a page being read): nothing done;
+      "partial" - the checks passed and the sign-ins (the cookies) deleted, by the browser itself, but files of its
+                  profile left: an antivirus may let no program but the browser into a profile it has used;
+      "failed"  - some of it is left (a file held by another program, or the folder a link to another place)."""
+    global _reader
+    if not _browser_lock.acquire(blocking=False):
+        return "busy"
+    try:
+        with _state_lock:                    # (a search still open goes through step 1 again: its clearance is gone)
+            if _passing is not None:
+                return "busy"
+            r, _reader = _reader, None
+            _passed.clear()
+        if r is not None:
+            r.close()
+        base = os.path.dirname(profile_dir("chromium"))
+        profiles = [profile_dir(kind) for kind in ("chromium", "firefox")]
+        if not any(os.path.lexists(p) for p in profiles):
+            return "empty"
+        failed = partial = False
+        for kind, prof in zip(("chromium", "firefox"), profiles):
+            if not os.path.lexists(prof):
+                continue
+            if not _profile_safe(prof):
+                failed = True                # (never through a link: only SaveSync's own folder is emptied)
+                continue
+            shutil.rmtree(prof, ignore_errors=True)
+            if not os.path.lexists(prof):
+                continue
+            if _browser_forget(kind):
+                partial = True
+            else:
+                failed = True
+        try:
+            os.unlink(_start_page_path(profiles[0]))
+        except OSError:
+            pass
+        try:
+            os.rmdir(base)                   # (only when nothing else is in it)
+        except OSError:
+            pass
+        result = "failed" if failed else "partial" if partial else "cleared"
+        logger.info(f"Anti-bot check: SaveSync's browser data - {result}")
+        return result
+    finally:
+        _browser_lock.release()
+
+
+def _browser_forget(kind: str) -> bool:
+    """The cookies of SaveSync's *kind* profile - the checks passed, the sign-ins - and its cache deleted by the
+    browser itself (out of sight, over its control port), for when the profile's files cannot be deleted from here:
+    an antivirus may let no program but the browser into a browser profile once it has been used. Nothing is read
+    from it. True when the browser said it was done."""
+    exe = _choice[1] if _choice[0] == kind else ""
+    if not exe:
+        exe = find_browser(kind)[1]          # (a profile of a browser that is not the default one: that browser)
+    if not exe:
+        return False                         # (no browser of that kind here any more: nothing to ask)
+    try:
+        reader = _READERS[kind](exe)
+    except Exception as e:
+        logger.debug(f"Anti-bot check: the browser did not start to forget its cookies: {e}")
+        return False
+    try:
+        if kind == "firefox":
+            reader.ws.call("storage.deleteCookies", {}, timeout=15)
+        else:
+            targets = reader._targets() or []
+            u = urllib.parse.urlsplit((targets[0] if targets else {}).get("webSocketDebuggerUrl", ""))
+            with _Ws(u.port, u.path) as ws:
+                ws.call("Network.clearBrowserCookies", {})
+                ws.call("Network.clearBrowserCache", {})
+        return True
+    except Exception as e:
+        logger.debug(f"Anti-bot check: the browser did not forget its cookies: {e}")
+        return False
+    finally:
+        reader.close()
 
 
 def _url_ok(url: str) -> bool:
@@ -185,7 +275,13 @@ def page_through_browser(url: str):
             logger.info(f"Anti-bot check on {site}: page skipped - offered for a manual check")
         return None
     with _browser_lock:
-        return _through_browser(url, site, s)
+        try:
+            return _through_browser(url, site, s)
+        except Exception as e:               # (the scraper calls this unguarded: a failure here skips the page alone)
+            logger.info(f"Anti-bot check on {site}: failed ({type(e).__name__}) - skipped")
+            logger.debug(f"Anti-bot check on {site}: {e}")
+            s.failed.add(site)
+            return None
 
 
 def _through_browser(url: str, site: str, s: Session):
@@ -199,6 +295,10 @@ def _through_browser(url: str, site: str, s: Session):
             s.failed.add(site)
             return None
     kind, exe = _choice
+    if not _profile_safe(profile_dir(kind)):
+        logger.info("Anti-bot check: SaveSync's browser profile folder is a link to another place - not used")
+        s.failed.add(site)
+        return None
     # Past this site's check already in a session still open: step 2 only. Not on the strength of a clearance left in
     # the profile by an earlier search: the user pressed "Verify manually" for this one, and the window is theirs -
     # to sign in, say (with a clearance still good the check passes at once, and they just close it).
@@ -235,6 +335,9 @@ def _read(url: str, s: Session):
     """Step 2 for *url*: its HTML, or None."""
     global _reader
     kind, exe = _choice
+    if not _url_ok(url):                     # (looked up again: step 1 may have taken minutes, the name moved since)
+        logger.info("Anti-bot check: the address now leads to a local one - not read")
+        return None
     for _attempt in (1, 2):
         if s.cancel.is_set() or _quitting.is_set():
             return None
@@ -243,10 +346,15 @@ def _read(url: str, s: Session):
         if _reader is None:
             try:
                 _reader = _READERS[kind](exe)
+            except _NotOurBrowser as e:
+                logger.info(f"Anti-bot check: the browser did not start out of sight ({e})")
+                return None
             except Exception as e:
                 # (a profile left unusable - a browser killed while it updated it - would fail the same way every
                 # time: it is SaveSync's own, so it starts afresh next time; only the remembered clearance is lost)
-                shutil.rmtree(profile_dir(kind), ignore_errors=True)
+                prof = profile_dir(kind)
+                if _profile_safe(prof):          # (never through a link: only SaveSync's own folder is emptied)
+                    shutil.rmtree(prof, ignore_errors=True)
                 logger.info(f"Anti-bot check: the browser did not start out of sight ({e}) - its profile reset")
                 return None
         got = _reader.read(url, READ_WAIT_S, s.cancel)
@@ -263,17 +371,26 @@ def _read(url: str, s: Session):
 # ── Step 1: the browser as it is, the user's to close ─────────────────────────────────────────────────────────
 
 def _start_page(prof: str, url: str, site: str) -> str:
-    """The page the window opens on - SaveSync's own, in the profile folder: what to do (pass the check; sign in
-    if they want what members only see; close the window), and the way to *url* - a button, and by itself after
-    a few seconds. The instructions cannot sit ON the site's page: that takes an extension or a control port, and a
+    """The page the window opens on - SaveSync's own, beside the profile folder (not in it: once Firefox has used
+    its profile, an antivirus may let no other program write there): what to do (pass the check; sign in if they
+    want what members only see; close the window), and the way to *url* - a button, and by itself after a few
+    seconds. The instructions cannot sit ON the site's page: that takes an extension or a control port, and a
     control port is what makes a browser tell the site it is being driven."""
     import html as _html
     from pathlib import Path
-    from i18n import t
+    from i18n import t, get_current_language
     e = _html.escape
-    auto = json.dumps(t("browser_check.start_auto", site=site, seconds="{seconds}"))
+    try:
+        lang = re.sub(r"[^A-Za-z-]", "", get_current_language() or "") or "en"
+    except Exception:
+        lang = "en"
+    # (inside <script>: "<", ">" and "&" as JSON escapes, so no text - a translation, a site's name - can close the
+    # script element or open a comment in it; non-ASCII, U+2028 included, is escaped by json.dumps already)
+    auto = (json.dumps(t("browser_check.start_auto", site=site, seconds="{seconds}"))
+            .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
     page = (
-        '<!doctype html><html><head><meta charset="utf-8">'  # i18n-ignore (HTML page skeleton)
+        # (its language said: no browser offers to translate SaveSync's own page)
+        f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8">'  # i18n-ignore (HTML page skeleton)
         f'<title>{e(t("browser_check.start_title"))}</title>'
         '<style>'  # i18n-ignore (HTML page skeleton)
         'body{font-family:system-ui,sans-serif;max-width:640px;margin:8vh auto;padding:0 20px;'  # i18n-ignore (CSS)
@@ -293,9 +410,14 @@ def _start_page(prof: str, url: str, site: str) -> str:
         '(function k(){if(n<=0){location.href=g;return}a.textContent=m.replace("{seconds}",n);n--;'  # i18n-ignore (script)
         'setTimeout(k,1000)})();</script></body></html>'  # i18n-ignore (script)
     )
-    path = Path(prof) / "savesync_start.html"
-    path.write_text(page, encoding="utf-8")
-    return path.as_uri()
+    path = _start_page_path(prof)
+    if not _write_in_profile(path, page, os.path.dirname(path)):
+        raise OSError("the start page could not be written")
+    return Path(path).as_uri()
+
+
+def _start_page_path(prof: str) -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(prof)), "savesync_start.html")
 
 
 def _pass_check(kind: str, exe: str, url: str, site: str, s: Session) -> str:
@@ -305,20 +427,31 @@ def _pass_check(kind: str, exe: str, url: str, site: str, s: Session) -> str:
     process of it ended - or none of its windows left on screen, for a browser that stays on in the background."""
     global _passing
     prof = profile_dir(kind)
-    _prepare_profile(kind, prof)
+    _prepare_profile(kind, prof, exe)
     try:
         start = _start_page(prof, url, site)
     except Exception as e:
         logger.debug(f"Anti-bot check: start page not written ({e}) - straight to the site")
         start = url
     if kind == "chromium":
-        args = [exe, f"--user-data-dir={prof}", "--no-first-run", "--no-default-browser-check", "--new-window", start]
+        # (no "translate this page?" bubble over the check: as in step 2 - nothing a site can see)
+        args = [exe, f"--user-data-dir={prof}", "--no-first-run", "--no-default-browser-check",
+                "--disable-features=Translate,TranslateUI", "--new-window", start]
     else:
         args = [exe, "-profile", prof, "-no-remote", "-new-instance", start]
+    if _quitting.is_set():
+        return "aborted"
     proc = _Proc(args, prof)
-    _passing = proc
+    # (under the lock shutdown() reads it under, after it sets _quitting: either shutdown() sees this browser and
+    # closes it, or this sees SaveSync quitting and closes it itself - never one left open on the way out)
+    with _state_lock:
+        _passing = proc
+        quitting = _quitting.is_set()
     logger.info(f"Anti-bot check on {site}: the browser opened ({kind}) - the user passes it, then closes it")
     try:
+        if quitting:
+            _close_gracefully(proc, kind, prof)
+            return "aborted"
         started = time.monotonic()
         had_window = False
         windowless = 0
@@ -339,13 +472,19 @@ def _pass_check(kind: str, exe: str, url: str, site: str, s: Session) -> str:
         _close_gracefully(proc, kind, prof)
         return "timeout"
     finally:
-        _passing = None
+        with _state_lock:
+            _passing = None
 
 
 # ── Step 2: the same profile, out of sight, with a control port ────────────────────────────────────────────────
 
 _GONE = object()        # read(): the browser ended under the reader
 _TIMED_OUT = object()   # read(): the page did not get past its check in time
+
+
+class _NotOurBrowser(RuntimeError):
+    """The reader's control port answers for some other program than the browser just started: nothing is wrong with
+    the profile - never reset for it (_read)."""
 
 
 class _ChromiumReader:
@@ -356,7 +495,7 @@ class _ChromiumReader:
 
     def __init__(self, exe: str):
         self.profile = profile_dir("chromium")
-        _prepare_profile("chromium", self.profile)
+        _prepare_profile("chromium", self.profile, exe)
         port_file = os.path.join(self.profile, "DevToolsActivePort")
         try:
             os.unlink(port_file)             # (one left by a browser that ended without cleaning up)
@@ -385,6 +524,16 @@ class _ChromiumReader:
             raise RuntimeError("its DevTools port did not open")
         self.port = port
         self.browser_path = path
+        # (the port answers for THIS browser: the one it wrote in its file, under the address that names it - not a
+        # file left over, nor another program that took the port in between)
+        try:
+            ws_url = (self._http("GET", "/json/version") or {}).get("webSocketDebuggerUrl", "")
+            ours = urllib.parse.urlsplit(ws_url).path == path
+        except Exception:
+            ours = False
+        if not ours:
+            _kill_tree(self.proc)
+            raise _NotOurBrowser("its DevTools port answers for another browser")
         _hide_windows(self.proc)
 
     def _http(self, method: str, path: str):
@@ -458,11 +607,22 @@ class _ChromiumReader:
             return None
 
     def close(self) -> None:
+        # Its tabs closed first: the browser brings back the tabs it had when it last ended, and the next window of
+        # this profile is the one the user is shown (step 1) - it would open beside SaveSync's page on the last page
+        # read here, another game's maybe. With none left it opens on SaveSync's page alone.
+        for target in self._targets() or []:
+            try:
+                self._http("GET", f"/json/close/{target.get('id')}")
+            except Exception:
+                pass
+        deadline = time.monotonic() + 5      # (closing is asynchronous: the browser told to end only once they are)
+        while time.monotonic() < deadline and self.proc.alive() and self._targets():
+            time.sleep(0.2)
         try:
             with _Ws(self.port, self.browser_path, timeout=5) as ws:
                 ws.call("Browser.close", {})
         except Exception:
-            pass
+            pass                             # (already on its way out: its last tab closed)
         _wait_ended(self.proc, "chromium", self.profile)
 
 
@@ -474,17 +634,19 @@ class _FirefoxReader:
 
     def __init__(self, exe: str):
         self.profile = profile_dir("firefox")
-        _prepare_profile("firefox", self.profile)
-        port = _free_port()
+        _prepare_profile("firefox", self.profile, exe)
+        # (port 0: Firefox takes a free one itself and says which - no port picked here that another program could
+        # take before it does)
         self.proc = _Proc([exe, "-profile", self.profile, "-no-remote", "-new-instance", "-headless",
-                           f"--remote-debugging-port={port}"], self.profile)
-        deadline = time.monotonic() + START_WAIT_S
+                           "--remote-debugging-port=0"], self.profile, stderr_pipe=True)
+        port = _bidi_port(self.proc, START_WAIT_S)
+        deadline = time.monotonic() + 10
         self.ws = None
-        while time.monotonic() < deadline and self.ws is None:
+        while port and time.monotonic() < deadline and self.ws is None:
             try:
                 self.ws = _Ws(port, "/session", timeout=10)
             except OSError:
-                time.sleep(0.5)
+                time.sleep(0.3)
         if self.ws is None:
             _kill_tree(self.proc)
             raise RuntimeError("its WebDriver BiDi port did not open")
@@ -542,6 +704,38 @@ class _FirefoxReader:
 
 _READERS = {"chromium": _ChromiumReader, "firefox": _FirefoxReader}
 
+_BIDI_LISTENING_RE = re.compile(rb"WebDriver BiDi listening on ws://127\.0\.0\.1:(\d+)")
+
+
+def _bidi_port(proc, wait_s: float) -> int:
+    """The port the Firefox of *proc* says its WebDriver BiDi listens on (on 127.0.0.1 only), or 0. Read from what it
+    writes to stderr - not from a file in its profile, which an antivirus may let no other program open - and that is
+    read to the end, as long as the browser runs (a full pipe would stop it), and thrown away: never logged (page
+    addresses go by in it)."""
+    stream = proc.popen.stderr
+    got = {}
+    said = threading.Event()
+
+    def drain():
+        try:
+            for line in stream:
+                if "port" not in got:
+                    m = _BIDI_LISTENING_RE.search(line)
+                    if m:
+                        got["port"] = int(m.group(1))
+                        said.set()
+        except (OSError, ValueError):
+            pass
+        finally:
+            said.set()                       # (it ended without saying: no port)
+
+    threading.Thread(target=drain, name="firefox-stderr", daemon=True).start()
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline and not said.wait(0.5):
+        if not proc.alive():
+            break
+    return got.get("port", 0)
+
 
 def _page_from(got):
     """The HTML once the page is the real one: loaded, its title not the check's, not a wall, still on the public
@@ -597,15 +791,15 @@ _WINDOWS_PLACES = (
 )
 
 
-def find_browser():
+def find_browser(kind: str = ""):
     """(kind, exe): the default browser when SaveSync can drive it, else the first one installed it can (Chromium
-    ones before Firefox ones); ("", "") when none."""
+    ones before Firefox ones); ("", "") when none. With *kind* ("chromium", "firefox"): only a browser of that kind."""
     try:
         if sys.platform == "win32":
-            return _windows_browser()
+            return _windows_browser(kind)
         if sys.platform == "darwin":
-            return _mac_browser()
-        return _unix_browser()
+            return _mac_browser(kind)
+        return _unix_browser(kind)
     except Exception as e:
         logger.debug(f"Browser lookup failed: {e}")
         return "", ""
@@ -638,7 +832,7 @@ def _windows_exe(cmd: str) -> str:
     return exe
 
 
-def _windows_browser():
+def _windows_browser(want: str = ""):
     import winreg
 
     def command(root, key):
@@ -678,12 +872,20 @@ def _windows_browser():
     bases = [os.environ.get(v, "") for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "USERPROFILE")]
     found += [os.path.join(b, rel) for rel in _WINDOWS_PLACES for b in bases if b]
     for exe in found:
-        if exe and _kind_of(exe) and os.path.isfile(exe):
-            return _kind_of(exe), exe
+        kind = _kind_of(exe) if exe else ""
+        if kind and (not want or kind == want) and _local_absolute(exe) and os.path.isfile(exe):
+            return kind, exe
     return "", ""
 
 
-def _unix_browser():
+def _local_absolute(path: str) -> bool:
+    """A full path on a drive of this computer ("C:\\..."): never a bare name or a relative one (looked up in the
+    current folder, whatever is there), nor a network share."""
+    drive, _rest = os.path.splitdrive(path)
+    return len(drive) == 2 and drive[1] == ":" and os.path.isabs(path)
+
+
+def _unix_browser(want: str = ""):
     default = ""
     try:
         default = subprocess.run(["xdg-settings", "get", "default-web-browser"], capture_output=True, text=True,
@@ -691,17 +893,21 @@ def _unix_browser():
     except Exception:
         pass
     stem = default[:-len(".desktop")] if default.endswith(".desktop") else default
-    names = _CHROMIUM_NAMES + _FIREFOX_NAMES
+    names = {"chromium": _CHROMIUM_NAMES, "firefox": _FIREFOX_NAMES}.get(want, _CHROMIUM_NAMES + _FIREFOX_NAMES)
     first = [n for n in (stem, stem.replace("-stable", "")) if n in names]
     for name in first + list(names):
         path = shutil.which(name)
-        if path:
+        # (a full path only: an empty or "." entry in PATH has shutil.which answer "firefox" or "./firefox" - a
+        # program of that name in whatever folder is current, which is not the browser)
+        if path and os.path.isabs(path):
             return ("firefox" if name in _FIREFOX_NAMES else "chromium"), path
     return "", ""
 
 
-def _mac_browser():
+def _mac_browser(want: str = ""):
     for app, kind in _MAC_APPS:
+        if want and kind != want:
+            continue
         folder = f"/Applications/{app}.app/Contents/MacOS"
         try:
             names = sorted(os.listdir(folder))
@@ -736,6 +942,10 @@ _FIREFOX_PREFS = (          # (a profile of SaveSync's: no welcome pages, no def
     'user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);',  # i18n-ignore (Firefox setting)
     'user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);',  # i18n-ignore (Firefox setting)
     'user_pref("browser.tabs.warnOnClose", false);',  # i18n-ignore (Firefox setting)
+    # (no "save this password?" panel: a sign-in is kept by its cookies, the password is never stored in this profile)
+    'user_pref("signon.rememberSignons", false);',  # i18n-ignore (Firefox setting)
+    # (no "translate this page?" panel over the check; translating is still there, from the address bar)
+    'user_pref("browser.translations.automaticallyPopup", false);',  # i18n-ignore (Firefox setting)
     # (a browser closed by force - the fallback when it does not close - must not start the next time in front of a
     # "safe mode?" question or a restored session: out of sight, nobody could answer it)
     'user_pref("toolkit.startup.max_resumed_crashes", -1);',  # i18n-ignore (Firefox setting)
@@ -743,17 +953,143 @@ _FIREFOX_PREFS = (          # (a profile of SaveSync's: no welcome pages, no def
 )
 
 
-def _prepare_profile(kind: str, prof: str) -> None:
-    os.makedirs(prof, exist_ok=True)
-    if kind == "firefox":
-        try:                                 # (written every time: a profile made by an earlier version gets them too)
-            with open(os.path.join(prof, "user.js"), "w", encoding="utf-8") as f:
-                f.write("\n".join(_FIREFOX_PREFS) + "\n")
-        except OSError:
-            pass
+def _profile_safe(prof: str) -> bool:
+    """SaveSync's profile folder - and the browser_check folder it is in - real folders, neither a link (symbolic
+    link, junction) to another place: the browser keeps clearances and sign-ins there, and a profile that will not
+    start is emptied (_read). Folders not there yet are fine: _prepare_profile makes them."""
+    p = os.path.abspath(prof)
+    for _level in (1, 2):
+        if os.path.islink(p) or _is_junction(p):
+            return False
+        p = os.path.dirname(p)
+    return True
+
+
+def _is_junction(path: str) -> bool:
+    isjunction = getattr(os.path, "isjunction", None)         # (Python 3.12+)
+    if isjunction is not None:
+        return isjunction(path)
+    try:
+        return getattr(os.lstat(path), "st_reparse_tag", 0) == 0xA0000003     # IO_REPARSE_TAG_MOUNT_POINT
+    except OSError:
+        return False
+
+
+def _prepare_profile(kind: str, prof: str, exe: str = "") -> None:
+    if not _profile_safe(prof):
+        raise OSError("the profile folder is a link to another place")
+    if sys.platform == "win32":
+        # (the folder inherits %LOCALAPPDATA%'s ACL, already this user's - and the system's - only. No mode: since
+        # Python 3.12.4 a mode of 0o700 gives it an ACL of its own instead)
+        os.makedirs(prof, exist_ok=True)
+    else:
+        # (this user's alone: makedirs' mode is cut by the umask, and an older version made it without one)
+        os.makedirs(prof, mode=0o700, exist_ok=True)
+        for folder in (prof, os.path.dirname(prof)):
+            try:
+                os.chmod(folder, 0o700)
+            except OSError:
+                pass
     deadline = time.monotonic() + 15
     while _profile_in_use(kind, prof) and time.monotonic() < deadline:
         time.sleep(0.3)                      # (the browser before it still closing)
+    if kind == "firefox":
+        # (written every time: a profile made by an earlier version gets them too. Not written - an antivirus that lets
+        # only Firefox into a Firefox profile it has used, see clear_data - the profile keeps the ones it has)
+        _write_in_profile(os.path.join(prof, "user.js"), "\n".join(_FIREFOX_PREFS) + "\n", prof)
+    else:
+        # Nothing over the window the user passes the check in: no "translate this page?" bubble (Brave offers it
+        # whatever --disable-features says), no "save this password?" one - a sign-in is kept by its cookies, the
+        # password never stored here - and Brave's product analytics off, so no notice about them across the top.
+        # Set in SaveSync's own profile (never the user's) with the browser closed, all else in it kept.
+        _merge_json_settings(os.path.join(prof, "Default", "Preferences"),
+                             {"translate": {"enabled": False},
+                              "credentials_enable_service": False, "credentials_enable_autosignin": False}, prof)
+        if "brave" in os.path.basename(exe).lower():
+            _merge_json_settings(os.path.join(prof, "Local State"),
+                                 {"brave": {"p3a": {"enabled": False, "notice_acknowledged": True}}}, prof)
+
+
+def _write_in_profile(path: str, text: str, top: str) -> bool:
+    """*text* written to *path*, a file in SaveSync's own browser folder *top*, whole or not at all: to a new file of
+    its own, put in its place - never written THROUGH a link left in its place, which is left alone, nor into a
+    folder on the way that is a link to another place. True when written."""
+    top = os.path.normcase(os.path.abspath(top))
+    folder = os.path.abspath(os.path.dirname(path))
+    probe = folder
+    while True:                              # (from the file's folder up to *top*, both included)
+        if os.path.islink(probe) or _is_junction(probe):
+            return False
+        parent = os.path.dirname(probe)
+        if os.path.normcase(probe) == top or parent == probe:
+            break
+        probe = parent
+    if os.path.islink(path) or _is_junction(path):
+        return False
+    tmp = ""
+    try:
+        os.makedirs(folder, exist_ok=True)
+        # A new file, never one already there (nor a link): created exclusively under a random name. Not
+        # tempfile.mkstemp: on Windows it takes a refusal (an antivirus that lets no other program into a profile a
+        # browser has used) for a name taken, and tries the next one - 2^31 times, the CPU at full the while.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = -1
+        for _attempt in range(3):
+            name = os.path.join(folder, f".savesync-{os.urandom(6).hex()}")
+            try:
+                fd = os.open(name, flags, 0o600)
+            except FileExistsError:
+                continue                     # (that name taken: another - any other refusal is final)
+            tmp = name
+            break
+        if fd < 0:
+            return False
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+        return True
+    except OSError as e:
+        logger.debug(f"Anti-bot check: {os.path.basename(path)} not written: {e}")
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return False
+
+
+def _merge_json_settings(path: str, wanted: dict, top: str) -> None:
+    """*wanted* ({section: {...: value}}) set in the browser's JSON settings file *path* (in SaveSync's browser folder
+    *top*) - made when there is none, every other setting in it kept; left alone when it cannot be read (the browser
+    only shows what it would), or when it is a link."""
+    if os.path.islink(path) or _is_junction(path):
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        state = {}
+    except (OSError, ValueError):
+        return
+    if not isinstance(state, dict):
+        return
+
+    def merge(into: dict, values: dict) -> bool:
+        changed = False
+        for key, value in values.items():
+            if isinstance(value, dict):
+                sub = into.get(key)
+                if not isinstance(sub, dict):
+                    sub = into[key] = {}
+                    changed = True
+                changed = merge(sub, value) or changed
+            elif into.get(key) != value or type(into.get(key)) is not type(value):
+                into[key] = value
+                changed = True
+        return changed
+
+    if merge(state, wanted):
+        _write_in_profile(path, json.dumps(state), top)
 
 
 def _profile_in_use(kind: str, prof: str) -> bool:
@@ -801,8 +1137,9 @@ def _child_env() -> dict:
         return dict(os.environ)
 
 
-def _spawn(args, hidden: bool = False):
-    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_child_env())
+def _spawn(args, hidden: bool = False, stderr_pipe: bool = False):
+    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+              stderr=subprocess.PIPE if stderr_pipe else subprocess.DEVNULL, env=_child_env())
     if sys.platform != "win32":
         kw["start_new_session"] = True       # (its own process group: closed as one)
     elif hidden:
@@ -819,15 +1156,23 @@ class _Proc:
     Firefox's launcher starts the real browser handing on its OWN parent, SaveSync, and ends: that browser is no
     child of the process started here. It is taken in as one of SaveSync's children of the same program that was
     not there yet when this one started AND names this profile on its command line - never the user's own browser,
-    which SaveSync also becomes the parent of when it opens a link while that browser is closed."""
+    which SaveSync also becomes the parent of when it opens a link while that browser is closed.
 
-    def __init__(self, args, profile: str = "", hidden: bool = False):
+    Each process is known by its PID AND the moment it started (*born*): Windows hands an ended process's PID to the
+    next one that starts, and a PID alone - still in the set, or the parent PID an unrelated process names - would
+    have SaveSync close or end a process that is not this browser's (_process_tree)."""
+
+    def __init__(self, args, profile: str = "", hidden: bool = False, stderr_pipe: bool = False):
         self.program = os.path.basename(args[0]).lower()
         self.mark = os.path.normcase(os.path.abspath(profile)) if profile else ""
         self.before = frozenset(_own_children(self.program)) if sys.platform == "win32" else frozenset()
-        self.popen = _spawn(args, hidden)
+        self.popen = _spawn(args, hidden, stderr_pipe)
         self.pid = self.popen.pid
         self.pids = frozenset({self.pid})
+        # (the first process is held by self.popen - its PID is not given away while this lives - and every process
+        # of this browser started after it)
+        self.started = _created(self.pid) if sys.platform == "win32" else None
+        self.born = {self.pid: self.started} if self.started is not None else {}
 
     def alive(self) -> bool:
         self.popen.poll()                    # (reaped: never a zombie counted as running)
@@ -839,15 +1184,25 @@ class _Proc:
                 return False
             except OSError:
                 return True
-        adopted = [p for p in _own_children(self.program)
-                   if p not in self.before and p not in self.pids and self._names_profile(p)]
-        self.pids = frozenset(self.pids) | set(_process_tree(*self.pids, *adopted))
-        return any(_pid_alive(p) for p in self.pids)        # (the set replaced whole: other threads read it)
+        if self.started is None:
+            return self.popen.poll() is None     # (when it started unknown: the one process held, nothing taken in)
+        roots = dict(self.born)
+        for p in _own_children(self.program):
+            if p in self.before or p in roots or not self._names_profile(p):
+                continue
+            when = _created(p)
+            if when is not None and when >= self.started:
+                roots[p] = when
+        self.born = _process_tree(roots)     # (replaced whole, as pids: other threads read them)
+        self.pids = frozenset(self.born)
+        return any(_pid_alive(p) for p in self.pids)
 
     def _names_profile(self, pid: int) -> bool:
+        """*pid*'s command line names this browser's profile. Unreadable is a no: a process that cannot be told
+        from the user's own browser is never taken in - and so never closed or ended with this one."""
         line = _command_line(pid)
         if line is None or not self.mark:
-            return True                      # (unreadable: it is at least one that started after this browser)
+            return False
         return self.mark in os.path.normcase(line.replace('"', ""))
 
     def poll(self):
@@ -875,15 +1230,6 @@ def _pid_alive(pid: int) -> bool:
         return k32.WaitForSingleObject(h, 0) == 0x102      # WAIT_TIMEOUT: still running
     finally:
         k32.CloseHandle(h)
-
-
-def _free_port() -> int:
-    s = socket.socket()
-    try:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-    finally:
-        s.close()
 
 
 def _own_children(program: str) -> list:
@@ -958,20 +1304,81 @@ def _snapshot() -> list:
     return out
 
 
-def _process_tree(*roots: int) -> list:
-    """*roots* and every process below them (Windows)."""
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_PROCESS_TERMINATE = 0x0001
+
+
+def _kernel32():
+    import ctypes
+    from ctypes import wintypes as wt
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    k32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(wt.FILETIME)] * 4
+    k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    return k32
+
+
+def _started_at(k32, handle):
+    """When the process behind *handle* started (a FILETIME, as a number), or None."""
+    import ctypes
+    from ctypes import wintypes as wt
+    times = [wt.FILETIME() for _ in range(4)]       # creation, exit, kernel, user
+    if not k32.GetProcessTimes(handle, *(ctypes.byref(x) for x in times)):
+        return None
+    return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+
+
+def _created(pid: int, k32=None):
+    """When the process *pid* started, or None: there is none, or it is not one this user may look at (Windows)."""
+    if sys.platform != "win32" or not pid:
+        return None
+    try:
+        k32 = k32 or _kernel32()
+        h = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return None
+        try:
+            return _started_at(k32, h)
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return None
+
+
+def _process_tree(roots: dict) -> dict:
+    """*roots* ({pid: when it started}) that are still those same processes, and every process below them - each
+    one started after its parent: an unrelated process whose own parent ended long ago names a PID that may since
+    have gone to one of these, and is no child of it. {pid: when it started} (Windows)."""
     if sys.platform != "win32":
-        return list(roots)
+        return dict(roots)
+    k32 = _kernel32()
     children: dict = {}
     for pid, ppid, _name in _snapshot():
-        children.setdefault(ppid, []).append(pid)
-    out, todo = [], list(roots)
+        if pid != ppid:
+            children.setdefault(ppid, []).append(pid)
+    out: dict = {}
+    todo = [(p, when) for p, when in roots.items() if when is not None and _created(p, k32) == when]
     while todo:
-        p = todo.pop()
-        if p not in out:
-            out.append(p)
-            todo.extend(children.get(p, []))
+        p, when = todo.pop()
+        if p in out:
+            continue
+        out[p] = when
+        for c in children.get(p, ()):
+            if c not in out:
+                c_when = _created(c, k32)
+                if c_when is not None and c_when >= when:
+                    todo.append((c, c_when))
     return out
+
+
+def _processes_of(proc) -> dict:
+    """{pid: when it started} of *proc*'s processes as they are now (Windows)."""
+    if hasattr(proc, "alive"):
+        proc.alive()                         # (its processes looked up afresh: the browser may be a new one)
+        return dict(getattr(proc, "born", {}))
+    return _process_tree({proc.pid: _created(proc.pid)})
 
 
 def _windows_of(proc, visible_only: bool = True) -> list:
@@ -980,9 +1387,7 @@ def _windows_of(proc, visible_only: bool = True) -> list:
         return []
     import ctypes
     from ctypes import wintypes as wt
-    if hasattr(proc, "alive"):
-        proc.alive()
-    pids = set(_process_tree(*getattr(proc, "pids", {proc.pid})))
+    pids = set(_processes_of(proc))
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     user32.EnumWindows.argtypes = [enum_proc, wt.LPARAM]
@@ -1003,6 +1408,8 @@ def _windows_of(proc, visible_only: bool = True) -> list:
 def _hide_windows(proc) -> None:
     """Step 2 is unseen: any window of its browser that shows itself is hidden again (Windows; elsewhere it sits
     off the screen)."""
+    if sys.platform != "win32":
+        return
     try:
         import ctypes
         from ctypes import wintypes as wt
@@ -1021,9 +1428,7 @@ def _close_gracefully(proc, kind: str = "", prof: str = "") -> None:
         if sys.platform == "win32":
             import ctypes
             from ctypes import wintypes as wt
-            if hasattr(proc, "alive"):
-                proc.alive()
-            pids = set(_process_tree(*getattr(proc, "pids", {proc.pid})))
+            pids = set(_processes_of(proc))
             user32 = ctypes.WinDLL("user32", use_last_error=True)
             enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
             user32.EnumWindows.argtypes = [enum_proc, wt.LPARAM]
@@ -1058,18 +1463,20 @@ def _wait_ended(proc, kind: str = "", prof: str = "", seconds: float = 15) -> No
 def _kill_tree(proc) -> None:
     try:
         if sys.platform == "win32":
-            import ctypes
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenProcess.restype = ctypes.c_void_p
-            k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-            k32.CloseHandle.argtypes = [ctypes.c_void_p]
-            if hasattr(proc, "alive"):
-                proc.alive()                     # (its processes looked up afresh: the browser may be a new one)
-            for pid in reversed(_process_tree(*getattr(proc, "pids", {proc.pid}))):
-                h = k32.OpenProcess(0x0001, False, pid)          # PROCESS_TERMINATE
+            k32 = _kernel32()
+            # (the newest first - children before their parents; each one ended only if the handle opened is to the
+            # very process looked up, started when it was: never one that has taken its PID since)
+            for pid, when in sorted(_processes_of(proc).items(), key=lambda kv: kv[1], reverse=True):
+                h = k32.OpenProcess(_PROCESS_TERMINATE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
                 if h:
-                    k32.TerminateProcess(h, 1)
-                    k32.CloseHandle(h)
+                    try:
+                        if _started_at(k32, h) == when:
+                            k32.TerminateProcess(h, 1)
+                    finally:
+                        k32.CloseHandle(h)
+            popen = getattr(proc, "popen", None)
+            if popen is not None and popen.poll() is None:
+                popen.kill()                     # (the first process, through the handle subprocess holds to it)
         else:
             import signal
             os.killpg(proc.pid, signal.SIGKILL)

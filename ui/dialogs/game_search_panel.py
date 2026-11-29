@@ -180,6 +180,7 @@ class GameSearchPanel(QDialog):
         from ui.browser_check_prompt import available
         if walled and available():
             self._wall_lbl.setText(t("browser_check.batch_wall_row", count=len(walled)))
+            self._wall_lbl.setToolTip(t("browser_check.privacy_note"))
             self._wall_lbl.setVisible(True)
             self._wall_btn.start()
 

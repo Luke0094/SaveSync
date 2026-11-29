@@ -998,10 +998,37 @@ def _looks_like_forum_reviews_html(html: str) -> bool:
         or _FORUM_REVIEW_CARD_RE.search(html)))
 
 
+def _forum_thread_key(url: str):
+    """(site, thread) of a forum thread's link - the thread by its number when the link has one (…/threads/<title>.
+    <number>/: a thread renamed keeps its number) - or None for a link that is no thread's."""
+    parts = urllib.parse.urlsplit(url or "")
+    m = re.search(r'/threads/([^/?#]+)', parts.path or "", re.IGNORECASE)    # (a forum in a folder too: /forums/threads/…)
+    if not m:
+        return None
+    segment = m.group(1).lower()
+    number = re.search(r'(?:^|\.)(\d+)$', segment)
+    return _site_of(url), (number.group(1) if number else segment)
+
+
+def _site_of(url: str) -> str:
+    return (urllib.parse.urlsplit(url or "").hostname or "").lower().removeprefix("www.")
+
+
 def _find_forum_reviews_tab(html: str, page_url: str) -> str:
-    """Absolute URL of the Reviews tab linked from a product thread, or ""."""
+    """Absolute URL of the Reviews tab linked from a product thread, or "".
+
+    Only THIS thread's own tab, on this site: never the reviews of another thread a post links to ("see the
+    reviews of my other game"), nor a site-wide reviews section in the menu - a forum without reviews for its
+    threads has neither tab nor request (and no anti-bot check for one)."""
     if not html:
         return ""
+    here_site, here_thread = _site_of(page_url), _forum_thread_key(page_url)
+
+    def own(link: str) -> bool:
+        if _site_of(link) != here_site:
+            return False
+        return here_thread is None or _forum_thread_key(link) == here_thread
+
     for m in re.finditer(
             r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>([\s\S]*?)</a>',
             html, re.IGNORECASE):
@@ -1009,13 +1036,18 @@ def _find_forum_reviews_tab(html: str, page_url: str) -> str:
         if _FORUM_THREAD_REVIEWS_HREF_RE.search(href):
             # The thread's own reviews page - as a whole: a link to it can carry a
             # filter (?version=, ?stars=), and the page unfiltered is what it shows.
-            return urllib.parse.urljoin(page_url, href.split("?")[0].split("#")[0])
+            link = urllib.parse.urljoin(page_url, href.split("?")[0].split("#")[0])
+            if own(link):
+                return link
+            continue
         text = re.sub(r'<[^>]+>', '', m.group(2))
         text = re.sub(r'\s+', ' ', text).strip()
         if _FORUM_REVIEWS_HREF_RE.search(href) or (
                 _FORUM_REVIEWS_TAB_TEXT_RE.match(text)
                 and re.search(r'review', href, re.IGNORECASE)):
-            return urllib.parse.urljoin(page_url, href)
+            link = urllib.parse.urljoin(page_url, href)
+            if own(link):
+                return link
     return ""
 
 

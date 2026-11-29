@@ -6,6 +6,6 @@ Comment=Back up, sync and restore your game saves
 Exec=savesync %F
 Icon=savesync
 Terminal=false
-Categories=Utility;Game;Archiving;
+Categories=Utility;Archiving;
 Keywords=save;backup;sync;games;
 StartupWMClass=savesync

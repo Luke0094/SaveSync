@@ -295,6 +295,7 @@ class SettingsPage(PageScrollMixin, QWidget):
             self._build_section_process_monitor,
             self._build_section_excluded_paths,
             self._build_section_detection,
+            self._build_section_browser,
             self._build_section_transfer,
             self._build_section_inline,
         ]
@@ -1341,6 +1342,49 @@ class SettingsPage(PageScrollMixin, QWidget):
         self._scroll_layout.addWidget(det_grp)
         return det_grp, "settings.section_save_detection"
 
+    def _build_section_browser(self):
+        # ── The browser of anti-bot checks (core.browser_check) ─────────────
+        # Where a site behind an anti-bot check is passed by hand: SaveSync's own browser profile, which keeps the
+        # checks passed and any sign-in - and the note said before it opens.
+        br_grp = _group(t("settings.section_browser"))
+        br_form = QFormLayout(br_grp)
+        br_form.setSpacing(14)
+
+        self._privacy_note_cb = WrappedCheckBox(t("settings.browser_privacy_note"),
+                                                t("settings.browser_privacy_note_tooltip"))
+        br_form.addRow(self._privacy_note_cb)
+
+        self._browser_data_btn = QPushButton(t("settings.browser_data_clear"))
+        self._browser_data_btn.setToolTip(t("settings.browser_data_clear_tooltip"))
+        self._browser_data_btn.clicked.connect(self._clear_browser_data)
+        self._browser_data_lbl = QLabel(t("settings.browser_data"))
+        self._browser_data_lbl.setToolTip(t("settings.browser_data_clear_tooltip"))
+        browser_row = QWidget()
+        browser_lay = QHBoxLayout(browser_row)
+        browser_lay.setContentsMargins(0, 0, 0, 0)
+        browser_lay.addWidget(self._browser_data_btn)
+        browser_lay.addStretch(1)
+        br_form.addRow(self._browser_data_lbl, browser_row)
+
+        self._scroll_layout.addWidget(br_grp)
+        return br_grp, "settings.section_browser"
+
+    def _refresh_privacy_note(self) -> None:
+        """The note's box as the config has it now: "Don't show again" ticked in the note itself lands there while
+        this page is built - taken as the saved state, not as a change of the user's here."""
+        from ui.browser_check_prompt import PRIVACY_NOTE_KEY
+        value = bool(get_config().get(PRIVACY_NOTE_KEY, True))
+        snapshot = getattr(self, "_snapshot", None)
+        if isinstance(snapshot, dict) and snapshot.get("browser_privacy_note") != value:
+            self._privacy_note_cb.blockSignals(True)
+            self._privacy_note_cb.setChecked(value)
+            self._privacy_note_cb.blockSignals(False)
+            snapshot["browser_privacy_note"] = value
+
+    def _clear_browser_data(self) -> None:
+        from ui.browser_check_prompt import clear_browser_data
+        clear_browser_data(self)
+
     def _build_section_transfer(self):
         # ── Config Transfer ─────────────────────────────────────────────────
         transfer_grp = _group(t("settings.section_config_transfer"))
@@ -1725,6 +1769,7 @@ class SettingsPage(PageScrollMixin, QWidget):
         self._poll_spin.valueChanged.connect(self._mark_dirty)
         self._idle_after_spin.valueChanged.connect(self._mark_dirty)
         self._auto_export_cb.stateChanged.connect(self._mark_dirty)
+        self._privacy_note_cb.stateChanged.connect(self._mark_dirty)
         try:
             from sync import get_orchestrator
             get_orchestrator().providers_updated.connect(self._apply_provider_state)
@@ -2105,6 +2150,7 @@ class SettingsPage(PageScrollMixin, QWidget):
             "poll": self._poll_spin.value(),
             "idle_after": self._idle_after_spin.value(),
             "auto_export": self._auto_export_cb.isChecked(),
+            "browser_privacy_note": self._privacy_note_cb.isChecked(),
             "correlation": self._correlation_cb.isChecked(),
             "correlation_window": self._correlation_spin.value(),
             "ignored": "",  # managed via unified process list, not a textarea
@@ -2215,6 +2261,8 @@ class SettingsPage(PageScrollMixin, QWidget):
         self._self_checks_freq_lbl.setEnabled(self._self_checks_cb.isChecked())
         _auto_exp = config.get("auto_export_config_enabled", True)
         self._auto_export_cb.setChecked(_auto_exp)
+        from ui.browser_check_prompt import PRIVACY_NOTE_KEY
+        self._privacy_note_cb.setChecked(bool(config.get(PRIVACY_NOTE_KEY, True)))
         self._apply_provider_state()
         _corr_on = config.get("save_correlation_enabled", False)
         self._correlation_cb.setChecked(_corr_on)
@@ -2338,6 +2386,8 @@ class SettingsPage(PageScrollMixin, QWidget):
         config.set("process_poll_interval",  self._poll_spin.value())
         config.set("idle_after_minutes",     self._idle_after_spin.value())
         config.set("auto_export_config_enabled", self._auto_export_cb.isChecked())
+        from ui.browser_check_prompt import PRIVACY_NOTE_KEY
+        config.set(PRIVACY_NOTE_KEY,             self._privacy_note_cb.isChecked())
         config.set("save_correlation_enabled",   self._correlation_cb.isChecked())
         config.set("save_correlation_window_ms", self._correlation_spin.value())
 
@@ -2560,6 +2610,7 @@ class SettingsPage(PageScrollMixin, QWidget):
             self._load_excluded_paths_list()
             self._load_suppression_list()
             self._p2p_friends_refresh()
+            self._refresh_privacy_note()     # ("Don't show again" ticked in the note meanwhile)
         except Exception as e:
             logger.debug(f"Settings lists refresh on show failed: {e}")
 
@@ -2881,6 +2932,7 @@ class SettingsPage(PageScrollMixin, QWidget):
             "backup_verify_enabled":      True,
             "backup_verify_interval_days": 7,
             "auto_export_config_enabled": True,
+            "browser_check_privacy_note": True,
             "save_correlation_enabled":   False,
             "save_correlation_window_ms": 1000,
             "ignored_processes":      [],
@@ -3126,6 +3178,12 @@ class SettingsPage(PageScrollMixin, QWidget):
         self._correlation_cb.setToolTip(t("settings.save_correlation_tooltip"))
         self._correlation_lbl.setText(t("settings.save_correlation_window"))
         self._correlation_spin.setToolTip(t("settings.save_correlation_window_tooltip"))
+        self._privacy_note_cb.setText(t("settings.browser_privacy_note"))
+        self._privacy_note_cb.setToolTip(t("settings.browser_privacy_note_tooltip"))
+        self._browser_data_lbl.setText(t("settings.browser_data"))
+        self._browser_data_lbl.setToolTip(t("settings.browser_data_clear_tooltip"))
+        self._browser_data_btn.setText(t("settings.browser_data_clear"))
+        self._browser_data_btn.setToolTip(t("settings.browser_data_clear_tooltip"))
         self._excluded_paths_group.setTitle(t("settings.excluded_paths_title"))
         self._excluded_paths_search.setPlaceholderText(t("settings.search_list"))
         self._suppression_search.setPlaceholderText(t("settings.search_list"))

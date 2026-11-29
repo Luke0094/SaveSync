@@ -13,6 +13,7 @@ VERIFICATION failure only, retries once with the alternative store
 preferred for the rest of the process, so affected hosts don't pay a failed
 handshake on every call. Verification itself is never disabled.
 """
+import http.client
 import logging
 import ssl
 import threading
@@ -123,10 +124,12 @@ def _not_public(url: str) -> str:
     host = (parts.hostname or "").strip("[]")
     if not host:
         return "no host"
-    if host.lower() in ("localhost", "localhost.localdomain") or host.lower().endswith(".localhost"):
+    name = host.lower().rstrip(".")          # ("localhost." is localhost too)
+    if name in ("localhost", "localhost.localdomain") or name.endswith(".localhost"):
         return "this computer"
+    legacy = _legacy_ipv4(host)
     try:
-        addrs = [ipaddress.ip_address(host)]
+        addrs = [legacy or ipaddress.ip_address(host)]
     except ValueError:
         # A name: looked up here only when no proxy is set - behind one, the proxy resolves it (and a fake-IP proxy
         # answers 198.18.x.x for every name, which says nothing about where the request really goes).
@@ -146,6 +149,37 @@ def _not_public(url: str) -> str:
         if _local_address(a):
             return f"a local or reserved address ({a})"
     return ""
+
+
+def _legacy_ipv4(host: str):
+    """*host* when it is an IPv4 address in one of the old forms browsers still read as one - 127.1, 2130706433,
+    0x7f000001, 0177.0.0.1, 0 (fewer than four parts, hexadecimal, octal) - as that address; else None. Not a name to
+    look up: a resolver may refuse them (Windows does) and so let them through, while a browser opens 127.0.0.1."""
+    import ipaddress
+    parts = host.split(".")
+    if parts and parts[-1] == "":
+        parts.pop()                          # (a final dot)
+    if not 1 <= len(parts) <= 4:
+        return None
+    nums = []
+    for part in parts:
+        low = part.lower()
+        try:
+            if low.startswith("0x"):
+                nums.append(int(low[2:] or "0", 16))
+            elif len(low) > 1 and low.startswith("0"):
+                nums.append(int(low, 8))
+            else:
+                nums.append(int(low, 10))
+        except ValueError:
+            return None                      # (a part that is no number: a name)
+    *head, last = nums
+    if any(n > 255 for n in head) or last >= 256 ** (5 - len(nums)):
+        return None
+    value = last
+    for i, n in enumerate(head):
+        value += n << (8 * (3 - i))
+    return ipaddress.IPv4Address(value)
 
 
 def _local_address(a) -> bool:
@@ -213,13 +247,60 @@ class _CappedResponse:
         return False
 
 
+def _connect_public(address, *args, **kwargs):
+    """socket.create_connection - refused when the address it reached is this computer or the local network. The name
+    is looked up again to connect (_not_public looked it up once already), and it may answer something else the second
+    time (DNS rebinding): what counts is where the connection went. Checked before a byte of the request is sent."""
+    import ipaddress
+    import socket
+    sock = socket.create_connection(address, *args, **kwargs)
+    try:
+        peer = ipaddress.ip_address(str(sock.getpeername()[0]).split("%", 1)[0])
+    except (OSError, ValueError):
+        sock.close()
+        raise OSError("not fetched: the address connected to could not be read")
+    if _local_address(peer):
+        sock.close()
+        raise OSError(f"not fetched: a local or reserved address ({peer})")
+    return sock
+
+
+class _PublicHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect_public
+
+
+class _PublicHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect_public
+
+
+class _PublicHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PublicHTTPConnection, req)
+
+
+class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PublicHTTPSConnection, req, context=self._context)
+
+
 def _urlopen(url_or_req, timeout, context):
     url = url_or_req.full_url if isinstance(url_or_req, urllib.request.Request) else str(url_or_req)
     why = _not_public(url)
     if why:
         raise urllib.error.URLError(f"not fetched: {why}")
-    https = urllib.request.HTTPSHandler(context=context) if context is not None else urllib.request.HTTPSHandler()
-    opener = urllib.request.build_opener(_PublicRedirectHandler(), https)
+    # Direct, the address actually connected to is checked too (_connect_public). Behind a proxy the connection is
+    # the proxy's - often on this computer - and the proxy resolves the names: as _not_public, not checked there.
+    direct = not urllib.request.getproxies()
+    https_handler = _PublicHTTPSHandler if direct else urllib.request.HTTPSHandler
+    https = https_handler(context=context) if context is not None else https_handler()
+    handlers = [_PublicRedirectHandler(), https]
+    if direct:
+        handlers.append(_PublicHTTPHandler())
+    opener = urllib.request.build_opener(*handlers)
     return _CappedResponse(opener.open(url_or_req, timeout=timeout))
 
 

@@ -126,8 +126,17 @@ def fetch_info_from_url(url: str) -> Optional[GameInfo]:
         raise UrlFetchError('blocked', status)
     if not (200 <= status < 300) or not html:
         raise UrlFetchError('network', status)
+    from core.browser_check import current_session
+    bcs = current_session()
+    walls_before = (len(bcs.walls), len(bcs.failed)) if bcs is not None else None
     info = _scrape_opengraph(u, html=html)
     if not info or not info.name:
+        # Another page it needs met an anti-bot wall - the game's thread, for a thread's reviews page pasted - and
+        # was skipped (or not got through in the browser): said as such, so that "Verify manually" is offered,
+        # rather than as a page with nothing on it.
+        if bcs is not None and (len(bcs.walls), len(bcs.failed)) != walls_before:
+            logger.info(f"Link on {urllib.parse.urlsplit(u).hostname}: a page it needs is behind an anti-bot wall")
+            raise UrlFetchError('blocked')
         return None
     host = urllib.parse.urlsplit(u).netloc.lower()
     if "steampowered.com" in host:

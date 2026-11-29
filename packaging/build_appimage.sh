@@ -115,11 +115,20 @@ mkdir -p "${APPDIR}/usr/bin" \
 
 cp -a "${BUILD}/dist/savesync/." "${APPDIR}/usr/bin/"
 
+# The AppStream id: the .desktop file is installed under it - appimagetool looks the metadata up by the .desktop's
+# name, and appstreamcli (which appimagetool runs, and stops on any warning of) wants it named after the id.
+APP_ID="io.github.luke0094.savesync"
+
 install -m 755 "${HERE}/AppRun"             "${APPDIR}/AppRun"
-install -m 644 "${HERE}/savesync.desktop"   "${APPDIR}/savesync.desktop"
-install -m 644 "${HERE}/savesync.desktop"   "${APPDIR}/usr/share/applications/savesync.desktop"
+install -m 644 "${HERE}/savesync.desktop"   "${APPDIR}/${APP_ID}.desktop"
+install -m 644 "${HERE}/savesync.desktop"   "${APPDIR}/usr/share/applications/${APP_ID}.desktop"
 install -m 644 "${ROOT}/assets/icon.png"    "${APPDIR}/savesync.png"
 install -m 644 "${ROOT}/assets/icon.png"    "${APPDIR}/usr/share/icons/hicolor/256x256/apps/savesync.png"
+
+# AppStream metadata (software centres, appimagetool's check): this version, built today.
+mkdir -p "${APPDIR}/usr/share/metainfo"
+sed -e "s/@VERSION@/${VERSION}/" -e "s/@DATE@/$(date -u +%Y-%m-%d)/" \
+    "${HERE}/savesync.metainfo.xml" > "${APPDIR}/usr/share/metainfo/${APP_ID}.appdata.xml"
 
 # ── fonts ───────────────────────────────────────────────────────────────
 # Bundled, and not left to the host. Measured on a clean Ubuntu 24.04: with
@@ -158,7 +167,7 @@ fi
 
 # appimagetool insists on both, and gives an unhelpful error when either is
 # missing — checked here so the message names the file.
-[ -f "${APPDIR}/savesync.desktop" ] || die "AppDir has no .desktop at its root"
+[ -f "${APPDIR}/${APP_ID}.desktop" ] || die "AppDir has no .desktop at its root"
 [ -f "${APPDIR}/savesync.png" ]     || die "AppDir has no icon at its root"
 
 # ── 3. appimagetool ─────────────────────────────────────────────────────

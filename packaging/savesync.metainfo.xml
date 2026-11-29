@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata of the AppImage. build_appimage.sh puts it in
+     usr/share/metainfo/io.github.luke0094.savesync.appdata.xml, with @VERSION@ and @DATE@ filled in from
+     core/constants.py's APP_VERSION and the day of the build, and names the .desktop file after the same id:
+     appimagetool looks the metadata up by the .desktop's name, and appstreamcli wants it named after the id. -->
+<component type="desktop-application">
+  <id>io.github.luke0094.savesync</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>PolyForm-Noncommercial-1.0.0</project_license>
+  <name>SaveSync</name>
+  <developer id="io.github.luke0094">
+    <name>Luke0094</name>
+  </developer>
+  <summary>Back up, sync and restore your game saves</summary>
+  <description>
+    <p>
+      SaveSync watches the games you play, finds their save folders on its own, keeps versioned local backups,
+      and mirrors everything to the cloud provider of your choice. Saves can also go straight to a friend, P2P,
+      with no server or cloud provider involved.
+    </p>
+    <ul>
+      <li>Versioned backups when a game closes, on a timer or on demand, each one restorable</li>
+      <li>Sync with Google Drive, OneDrive, Dropbox, WebDAV, rclone or a plain folder</li>
+      <li>A game library, a save editor and an always-on-top in-game overlay</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.luke0094.savesync.desktop</launchable>
+  <url type="homepage">https://github.com/Luke0094/SaveSync-Your-saves-everywhere</url>
+  <url type="bugtracker">https://github.com/Luke0094/SaveSync-Your-saves-everywhere/issues</url>
+  <provides>
+    <binary>savesync</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

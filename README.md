@@ -732,7 +732,8 @@ savesync/
 │   ├── game_api.py                # Web metadata search orchestration
 │   ├── game_sources/              # Steam, VNDB, wikis, store/forum scrapers
 │   ├── enrichment.py              # Fills missing metadata on found titles
-│   ├── net.py                     # Shared HTTP session and retry policy
+│   ├── net.py                     # Shared HTTP session and retry policy - public addresses only
+│   ├── browser_check.py           # Anti-bot checks passed in your browser, on SaveSync's own profile
 │   ├── credentials.py             # Secure credential store (keyring + AES fallback)
 │   ├── machine.py                 # Machine fingerprint for cross-machine detection
 │   ├── self_checks.py             # Data-integrity checks (one list, two callers)
@@ -1140,11 +1141,14 @@ first, and only what you keep is saved.
 3. **The rest of the web** — a search-engine query (Brave, Bing, public SearXNG instances, DuckDuckGo, in that
    order); each result page is read for the structured data it publishes (OpenGraph, JSON-LD), and forum threads
    for their overview, developer, date, tag lists (spoiler-wrapped ones included), languages, store link and
-   screenshots.
+   screenshots. A thread's user reviews are read from **its own** reviews tab, when it has one (…/reviews,
+   …/br-reviews): a forum without one gets no extra request, and a link in a post to another thread's reviews, or
+   to the site's reviews section, is never followed.
 
 Step 2 and step 3 are reached only when you say yes after the previous one found nothing; **No** in the result
 picker moves on to the next step, closing it stops the search. A **pasted link** is read directly (Steam and VNDB
-links through their APIs).
+links through their APIs); a thread's reviews page pasted fills the game from its thread, and the reviews from the
+page pasted. While a link is read, its button says **Waiting…**.
 
 </details>
 
@@ -1196,6 +1200,12 @@ links through their APIs).
   public instances.
 - **Identification**: the APIs are told it is SaveSync; web pages and pictures are requested with a common browser
   User-Agent.
+- **Never this PC or the local network**: an address from a search result, a page or a redirect that points at
+  this computer or the local network (127.0.0.1, the router, a NAS…) is not fetched. The name is looked up and
+  checked; old numeric forms of an address (`127.1`, `2130706433`, `0x7f000001`) are read the way browsers read
+  them; and the address the connection actually reached is checked again before anything is sent, so a name that
+  answers one address to the check and another to the connection (DNS rebinding) gets nowhere. Behind a proxy the
+  proxy looks the names up, so there only addresses written as numbers are checked.
 - **Pacing**: search engines are spaced out (3 s between requests to Brave and DuckDuckGo, 2 s for Bing and SearXNG).
   An engine that blocks sits out 5 minutes, three blocks in a row an hour; a failing SearXNG instance, 30 minutes.
   When every engine is cooling down the search says so and how long to wait. The sites queried directly (Steam,
@@ -1205,8 +1215,11 @@ links through their APIs).
 - **Anti-bot checks** (Cloudflare's *Just a moment...*, DDoS-Guard): a page behind one is skipped, as before, and
   **Verify manually (30)** appears beside the error — in the link dialog, under the card's search status ("*site* is
   behind an anti-bot check"), at the end of a batch search ("N titles met an anti-bot check"). Let the countdown
-  run out and nothing changes. Pressed, that page — those titles, for a batch — is read again through the browser,
-  with your default browser when SaveSync can drive it, else the first one installed that it can —
+  run out and nothing changes. Pressed, a short note comes first — what stays of it: the checks passed, sign-ins
+  and cookies stay in SaveSync's own browser profile, on this PC, until you clear them — with **Open the browser**,
+  **Cancel** and *Don't show again* (**Settings → Anti-bot check browser** shows it again). Then that page — those
+  titles, for a batch — is read again through the browser, with your default browser when SaveSync can drive it,
+  else the first one installed that it can —
   Chromium-based: Brave, Chrome (Beta, Dev, Canary), Edge, Vivaldi, Opera / Opera GX, Chromium and
   ungoogled-chromium, Thorium, Yandex, Cent; Firefox-based: Firefox, LibreWolf, Waterfox, Floorp, Zen. On Windows
   the browsers registered with the system are found wherever they were installed. Not Tor Browser or Mullvad
@@ -1215,19 +1228,42 @@ links through their APIs).
      says so, `navigator.webdriver`, and the checks look at that) — in a window of its own, on SaveSync's own
      profile, never yours. It opens on a SaveSync page that says what to do and takes you to the site (a button, or
      by itself after 10 s): pass the check; sign in to your account if you want what only members see (spoilers,
-     gated links — the sign-in stays in that profile, on this PC only); then **close the window**;
+     gated links — the sign-in stays in that profile, on this PC only); then **close the window**. Nothing sits
+     over the check: in that profile the browser offers no translation and no *save this password?* (a sign-in is
+     kept by its cookies, the password is not stored), and Brave sends no product analytics from it, so it shows no
+     notice about them;
   2. the moment it closes, SaveSync opens that profile again, unseen — Chromium hidden (not headless: a headless
-     browser names itself in its user agent, and the clearance is bound to the one that passed), Firefox headless —
-     with a control port on 127.0.0.1 (DevTools, WebDriver BiDi for Firefox), and reads the page with the clearance
-     (and sign-in) the profile holds. Later walls of the same site go straight to this step, with no window.
+     browser names itself in its user agent — `HeadlessChrome` — and the clearance is bound to the one that passed),
+     Firefox headless — with a control port on 127.0.0.1 (DevTools, WebDriver BiDi for Firefox: Firefox picks the
+     port itself and says which; Chromium's is checked to answer for the browser just started), and reads the page
+     with the clearance (and sign-in) the profile holds. Later walls of the same site go straight to this step, with
+     no window. Before it ends it closes its tabs, so the next window opens on SaveSync's page alone, never beside
+     the last page read here.
 
   The instructions cannot sit on the site's own page — that takes an extension or a control port in the window you
   pass the check in — and step 2 cannot be left out, for the same reason. A page still behind its check is
   skipped; closing the dialog stops the check and closes the window. What a forum shows signed-out visitors instead
   of member-only content ("You don't have permission to view the spoiler content", "Log in or register to see
   links") never ends up in a description or a field. The profile lives in `%LOCALAPPDATA%\SaveSync\browser_check`
-  (`~/.cache/SaveSync/browser_check` on Linux), outside the data folder: never exported or synced; deleting it
-  resets it (and signs you out). Never for a run resumed at launch, never for local-network addresses.
+  (`~/.cache/SaveSync/browser_check` on Linux, `~/Library/Caches/SaveSync/browser_check` on macOS), outside the
+  data folder: never exported or synced, kept to your user account (0700 on Linux and macOS; on Windows it has your
+  user folder's permissions), and refused if it is a link to another place. Never for a run resumed at launch,
+  never for local-network addresses.
+
+  **Settings → Anti-bot check browser → Clear SaveSync's browser data** deletes that profile (and signs you out);
+  your own browser is never touched. Some antivirus programs (seen with ESET) let no program but the browser itself
+  into a browser profile once it has been used: there the files cannot be deleted, so the browser is asked to
+  delete its own cookies — the checks passed and the sign-ins — and the message says which folder is left. On such
+  a PC the settings that keep prompts off reach only a profile made from this version on.
+
+  **If an antivirus flags `core/browser_check.py`** (some engines report it heuristically, e.g. as
+  *Generic.PY.Stealer*): to pass the check it does things a cookie thief also does — it finds the installed
+  browsers (registry, install folders), starts one with a control port, keeps its window out of sight, reads
+  browser processes' command lines to know which are its own, and ends them. What it does not do: it never opens
+  your own browser profile — only SaveSync's, in the folder above — never reads cookies or passwords (the clear
+  button only asks the browser to delete its own), and its control ports listen on 127.0.0.1 only. Bitdefender
+  has confirmed the detection as a false positive and is removing it, and the smaller engines built on its own
+  follow; if it still shows, update the antivirus' definitions.
 
 </details>
 
@@ -3106,6 +3142,7 @@ Every setting that has a default, by name.
 | `auto_scan_on_exit` | true | Scan for save paths when a game exits |
 | `auto_sync_after_backup` | true | Sync to cloud after each backup (greyed out in Settings, still showing its value, until a sync provider is connected) |
 | `save_correlation_enabled` | false | Claim saves by write-time correlation (see above) |
+| `browser_check_privacy_note` | true | **Settings → Anti-bot check browser**: the note shown before **Verify manually** opens the browser (what stays in SaveSync's browser profile, and where to clear it). *Don't show again* in the note turns it off; tick it here to see it again |
 | `save_correlation_window_ms` | 1000 | How far apart the two writes may be. Weaker candidates get 40% of it |
 | `backup_verify_enabled` | true | Check backup archives on a schedule |
 | `backup_verify_interval_days` | 7 | How often that check runs |
